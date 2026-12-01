@@ -2,13 +2,13 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
-const f=vi.hoisted(()=>({request:vi.fn(),load:vi.fn(),acquire:vi.fn(),publish:vi.fn(),identity:vi.fn(),network:vi.fn()}))
+const f=vi.hoisted(()=>({request:vi.fn(),load:vi.fn(),acquire:vi.fn(),publish:vi.fn(),identity:vi.fn(),network:vi.fn(),authenticated:vi.fn(async()=>({authenticated:true}))}))
 vi.mock('../src/utils/certification',async()=>{
  const actual=await vi.importActual<typeof import('../src/utils/certification')>('../src/utils/certification')
- return {...actual,loadMetadata:f.load,request:f.request,wallet:{getPublicKey:f.identity,isAuthenticated:vi.fn(async()=>({authenticated:true}))},CertificateAttempt:class extends actual.CertificateAttempt{constructor(family: 'email'|'x'|'discord'){super(family,{metadata:f.load,identity:async()=>(await f.identity()).publicKey,network:f.network,acquire:f.acquire,verify:async()=>true,stored:async()=>true,publish:f.publish})}}}
+ return {...actual,loadMetadata:f.load,request:f.request,wallet:{getPublicKey:f.identity,isAuthenticated:f.authenticated},CertificateAttempt:class extends actual.CertificateAttempt{constructor(family: 'email'|'x'|'discord'){super(family,{metadata:f.load,identity:async()=>(await f.identity()).publicKey,network:f.network,acquire:f.acquire,verify:async()=>true,stored:async()=>true,publish:f.publish})}}}
 })
 import CertificationPage from '../src/pages/CertificationPage'
-import App from '../src/App'
+import App, { WalletStatus } from '../src/App'
 import { families } from '../src/utils/certification'
 const issuer='02'+'a'.repeat(64),subject='03'+'b'.repeat(64)
 const metadata={version:'fixture',issuer:{publicKey:issuer,network:'main'},families:Object.values(families).map(item=>({...item,fields:[...item.fields],enabled:true})),verification:{maxAgeSeconds:900}}
@@ -19,6 +19,15 @@ function page(family:'email'|'x'|'discord'='email'){render(<MemoryRouter><Certif
 async function send(){fireEvent.change(screen.getByTestId('email-address'),{target:{value:'fixture@example.invalid'}});await waitFor(()=>expect((screen.getByTestId('send-code') as HTMLButtonElement).disabled).toBe(false));fireEvent.click(screen.getByTestId('send-code'));await screen.findByTestId('verification-code')}
 async function verify(){fireEvent.change(screen.getByTestId('verification-code'),{target:{value:'123456'}});fireEvent.click(screen.getByTestId('verify-code'))}
 describe('actual frontend routes with offline fixture dependencies',()=>{
+ it('waits for a cold wallet without asking the user to reconnect prematurely', async () => {
+   f.authenticated.mockResolvedValueOnce({authenticated:false}).mockResolvedValueOnce({authenticated:true})
+   render(<MemoryRouter><WalletStatus/></MemoryRouter>)
+   expect(screen.getByTestId('wallet-status').textContent).toBe('Checking wallet connection…')
+   await screen.findByText('Wallet connected', {}, {timeout:2500})
+   expect(f.authenticated).toHaveBeenCalledTimes(2)
+   expect(f.request).not.toHaveBeenCalled()
+   expect(f.acquire).not.toHaveBeenCalled()
+ })
  it('ignores old global consent and defaults private for every family',()=>{localStorage.setItem('isChecked','true');for(const family of ['email','x','discord'] as const){page(family);expect((screen.getByTestId('publication-consent') as HTMLInputElement).checked).toBe(false);cleanup()}})
  it('email private journey saves receipt without publication',async()=>{page();await send();expect(screen.getByTestId('resend-code')).toBeTruthy();expect(screen.getByTestId('change-address')).toBeTruthy();await verify();await screen.findByTestId('certificate-receipt');expect(f.acquire).toHaveBeenCalledOnce();expect(f.publish).not.toHaveBeenCalled();expect(screen.getByTestId('flow-status').getAttribute('data-stage')).toBe('complete')})
  it('failed code never displays issued receipt and allows correcting it',async()=>{f.request.mockImplementation(async(_family,data)=>data.funcAction==='sendEmail'?{emailSentStatus:true,sentEmail:data.email}:{verificationStatus:false});page();await send();await verify();await screen.findByRole('alert');expect(screen.queryByTestId('certificate-receipt')).toBeNull();expect(f.acquire).not.toHaveBeenCalled();expect((screen.getByTestId('verify-code') as HTMLButtonElement).disabled).toBe(false)})
