@@ -1,4 +1,4 @@
-import { AuthFetch, Certificate, IdentityClient, WalletClient, AcquireCertificateResult } from '@bsv/sdk'
+import { AuthFetch, Certificate, Hash, IdentityClient, Utils, WalletClient, AcquireCertificateResult } from '@bsv/sdk'
 import { getBaseUrl, getBackendUrl } from './getBackendUrl'
 export class FlowError extends Error {}
 export type Family = 'email' | 'x' | 'discord'
@@ -7,12 +7,19 @@ export const families = {
   x: { name: 'X', type: 'vdDWvftf1H+5+ZprUw123kjHlywH+v20aPQTuXgMpNc=', fields: ['userName', 'profilePhoto'] },
   discord: { name: 'Discord', type: '2TgqRC35B1zehGmB21xveZNc7i5iqHc0uxMb+1NMPW4=', fields: ['userName', 'profilePhoto'] }
 } as const
-export interface Metadata { version: string; issuer: { publicKey: string; network: 'main' | 'test' }; families: {type: string; name: string; fields: string[]; enabled: boolean}[]; verification: {maxAgeSeconds: number} }
+type IssuerNetwork = 'main' | 'test' | 'ttn'
+type Checkpoint = { height: number; hash: string }
+export interface Metadata { version: string; issuer: { publicKey: string; network: IssuerNetwork; checkpoint?: Checkpoint }; families: {type: string; name: string; fields: string[]; enabled: boolean}[]; verification: {maxAgeSeconds: number} }
+export const networkName: Record<IssuerNetwork, string> = {main: 'Mainnet', test: 'Legacy Testnet', ttn: 'Terra Testnet'}
 export const wallet = new WalletClient('auto')
 export const sameFields = (a: string[], b: string[]) => a.length === b.length && [...a].sort().every((v, i) => v === [...b].sort()[i])
 export function validateMetadata(value: unknown): Metadata {
   const data = value as Metadata
-  if (!data || typeof data.version !== 'string' || !/^(02|03)[0-9a-f]{64}$/i.test(data.issuer?.publicKey ?? '') || !['main', 'test'].includes(data.issuer?.network) || !Array.isArray(data.families) || !Number.isFinite(data.verification?.maxAgeSeconds) || data.verification.maxAgeSeconds <= 0) throw new FlowError('The certification service has not provided a valid issuer descriptor. Retry service check.')
+  if (!data || typeof data.version !== 'string' || !/^(02|03)[0-9a-f]{64}$/i.test(data.issuer?.publicKey ?? '') || !['main', 'test', 'ttn'].includes(data.issuer?.network) || !Array.isArray(data.families) || !Number.isFinite(data.verification?.maxAgeSeconds) || data.verification.maxAgeSeconds <= 0) throw new FlowError('The certification service has not provided a valid issuer descriptor. Retry service check.')
+  const checkpoint = data.issuer.checkpoint
+  if (data.issuer.network === 'ttn' && (!checkpoint || !Number.isSafeInteger(checkpoint.height) || checkpoint.height < 1 || !/^[a-f0-9]{64}$/i.test(checkpoint.hash))) {
+    throw new FlowError('The test service has not provided a valid Terra Testnet checkpoint. Retry service check.')
+  }
   for (const item of data.families) {
     if (typeof item.type !== 'string' || typeof item.name !== 'string' || typeof item.enabled !== 'boolean' || !Array.isArray(item.fields) || item.fields.some(f => typeof f !== 'string')) throw new FlowError('The service capability descriptor is invalid.')
   }
@@ -30,7 +37,9 @@ export async function loadMetadata(): Promise<Metadata> {
   try {
     const response = await fetch(getBaseUrl() + '/metadata', {cache: 'no-store', signal: controller.signal})
     if (!response.ok) throw new FlowError('The certification service is unavailable. Retry service check.')
-    return validateMetadata(await response.json())
+    const data = validateMetadata(await response.json())
+    if (window.location.hostname === 'staging.socialcert.net' && data.issuer.network !== 'ttn') throw new FlowError('The test service is on the wrong network.')
+    return data
   } catch { throw new FlowError('The certification service could not be checked. Retry service check.') }
   finally { clearTimeout(timeout) }
 }
@@ -38,6 +47,7 @@ export async function request(family: Family, data: Record<string, unknown>): Pr
   const response = await new AuthFetch(wallet).fetch(getBackendUrl(family), {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)})
   const result = await response.json()
   if (!response.ok || result?.status === 'error') {
+    if (result?.code === 'ERR_TEST_RECIPIENT') throw new FlowError('Use a QA inbox that has been enabled for Terra testing.')
     const messages: Record<number,string> = {401:'Connect or unlock your wallet, then start verification again.',403:'This method is unavailable or your authorization expired. Start verification again.',409:'The account verification expired or changed. Start verification again.',429:'The service sending or attempt limit was reached. Wait before trying again.',503:'A provider or service dependency is temporarily unavailable. Try again later.'}
     throw new FlowError(messages[response.status] ?? 'The service could not complete this step. Start verification again or contact operator support.')
   }
@@ -48,6 +58,7 @@ export interface FlowDeps {
   metadata: () => Promise<Metadata>
   identity: () => Promise<string>
   network: () => Promise<'mainnet' | 'testnet'>
+  headerAt?: (height: number) => Promise<string>
   acquire: (issuer: string, type: string, fields: Record<string,string>) => Promise<AcquireCertificateResult>
   verify: (certificate: AcquireCertificateResult) => Promise<boolean>
   stored: (certificate: AcquireCertificateResult) => Promise<boolean>
@@ -57,6 +68,7 @@ export const liveDeps: FlowDeps = {
   metadata: loadMetadata,
   identity: async () => (await wallet.getPublicKey({identityKey: true})).publicKey,
   network: async () => (await wallet.getNetwork()).network,
+  headerAt: async height => (await wallet.getHeaderForHeight({height})).header,
   acquire: (issuer, type, fields) => wallet.acquireCertificate({certifier: issuer, certifierUrl: getBaseUrl(), type, acquisitionProtocol: 'issuance', fields}),
   verify: certificate => Certificate.fromObject(certificate).verify(),
   stored: async certificate => {
@@ -68,6 +80,18 @@ export const liveDeps: FlowDeps = {
     return false
   },
   publish: (certificate, fields) => new IdentityClient(wallet).publiclyRevealAttributes(certificate, fields)
+}
+
+export async function requireWalletNetwork(metadata: Metadata, deps: FlowDeps = liveDeps): Promise<void> {
+  const { network, checkpoint } = metadata.issuer
+  const wrongNetwork = () => new FlowError(`Your wallet network does not match. Switch to ${networkName[network]} before continuing.`)
+  if (await deps.network() !== (network === 'main' ? 'mainnet' : 'testnet')) throw wrongNetwork()
+  if (network !== 'ttn') return
+  if (!checkpoint || !deps.headerAt) throw wrongNetwork()
+  const header = await deps.headerAt(checkpoint.height).catch(() => undefined)
+  if (!header || !/^[a-f0-9]{160}$/i.test(header) || Utils.toHex(Hash.hash256(Utils.toArray(header, 'hex')).reverse()) !== checkpoint.hash.toLowerCase()) {
+    throw wrongNetwork()
+  }
 }
 export type Stage = 'idle' | 'verifying' | 'issuing' | 'issued' | 'publishing' | 'complete' | 'partial' | 'error'
 /** Holds the acquired receipt before checking it. Recovery must never acquire a second certificate. */
@@ -87,7 +111,8 @@ export class CertificateAttempt {
       const expected = requireFamily(metadata, this.family)
       if (!sameFields(Object.keys(fields), [...expected.fields]) || Object.values(fields).some(v => typeof v !== 'string' || !v)) throw new FlowError('The provider did not return the required account attributes. Start again.')
       const subject = await this.deps.identity()
-      if (await this.deps.network() !== (metadata.issuer.network === 'main' ? 'mainnet' : 'testnet')) throw new FlowError('Your wallet network does not match this certification service. Switch to the indicated network before continuing.')
+      await requireWalletNetwork(metadata, this.deps)
+      if (reveal && metadata.issuer.network === 'ttn') throw new FlowError('Public sharing is unavailable on this test service.')
       if (!this.certificate) {
         if (this.attempted) throw new FlowError('Issuance could not be confirmed. Check your wallet before starting again; this page will not issue another certificate automatically.')
         this.attempted = true
