@@ -9,6 +9,8 @@ import VerifyResult from './pages/VerifyResult/VerifyResult'
 import Page from './components/Page'
 import './App.scss'
 
+const startupRetryDelays = [1500, 3000, 6000]
+
 async function isWalletConnected() {
   let timeout: number | undefined
   try {
@@ -33,17 +35,17 @@ export function WalletStatus(){
 
   useEffect(() => {
     let active = true
-    const probe = async (allowStartupRetry: boolean) => {
+    const probe = async (retry: number | undefined) => {
       const connected = await isWalletConnected()
       if (!active) return
-      if (!connected && allowStartupRetry) {
-        nextProbe = window.setTimeout(() => { void probe(false) }, 750)
+      if (!connected && retry !== undefined && retry < startupRetryDelays.length) {
+        nextProbe = window.setTimeout(() => { void probe(retry + 1) }, startupRetryDelays[retry])
         return
       }
       setStatus(connected ? 'ready' : 'missing')
     }
     // A cold embedded browser can render before its native wallet is ready.
-    let nextProbe = window.setTimeout(() => { void probe(checkRequest === 0) }, 0)
+    let nextProbe = window.setTimeout(() => { void probe(checkRequest === 0 ? 0 : undefined) }, 0)
     return () => {
       active = false
       window.clearTimeout(nextProbe)

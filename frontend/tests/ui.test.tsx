@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
 const f=vi.hoisted(()=>({request:vi.fn(),load:vi.fn(),acquire:vi.fn(),publish:vi.fn(),identity:vi.fn(),network:vi.fn(),authenticated:vi.fn(async()=>({authenticated:true}))}))
@@ -20,13 +20,23 @@ async function send(){fireEvent.change(screen.getByTestId('email-address'),{targ
 async function verify(){fireEvent.change(screen.getByTestId('verification-code'),{target:{value:'123456'}});fireEvent.click(screen.getByTestId('verify-code'))}
 describe('actual frontend routes with offline fixture dependencies',()=>{
  it('waits for a cold wallet without asking the user to reconnect prematurely', async () => {
-   f.authenticated.mockResolvedValueOnce({authenticated:false}).mockResolvedValueOnce({authenticated:true})
-   render(<MemoryRouter><WalletStatus/></MemoryRouter>)
-   expect(screen.getByTestId('wallet-status').textContent).toBe('Checking wallet connection…')
-   await screen.findByText('Wallet connected', {}, {timeout:2500})
-   expect(f.authenticated).toHaveBeenCalledTimes(2)
-   expect(f.request).not.toHaveBeenCalled()
-   expect(f.acquire).not.toHaveBeenCalled()
+   vi.useFakeTimers()
+   try {
+     f.authenticated.mockResolvedValueOnce({authenticated:false})
+       .mockResolvedValueOnce({authenticated:false}).mockResolvedValueOnce({authenticated:false})
+       .mockResolvedValueOnce({authenticated:true})
+     render(<MemoryRouter><WalletStatus/></MemoryRouter>)
+     await act(async () => { await vi.advanceTimersByTimeAsync(4500) })
+     expect(f.authenticated).toHaveBeenCalledTimes(3)
+     expect(screen.getByTestId('wallet-status').textContent).toBe('Checking wallet connection…')
+     await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
+     expect(screen.getByTestId('wallet-status').textContent).toBe('Wallet connected')
+     expect(f.authenticated).toHaveBeenCalledTimes(4)
+     expect(f.request).not.toHaveBeenCalled()
+     expect(f.acquire).not.toHaveBeenCalled()
+   } finally {
+     vi.useRealTimers()
+   }
  })
  it('ignores old global consent and defaults private for every family',()=>{localStorage.setItem('isChecked','true');for(const family of ['email','x','discord'] as const){page(family);expect((screen.getByTestId('publication-consent') as HTMLInputElement).checked).toBe(false);cleanup()}})
  it('email private journey saves receipt without publication',async()=>{page();await send();expect(screen.getByTestId('resend-code')).toBeTruthy();expect(screen.getByTestId('change-address')).toBeTruthy();await verify();await screen.findByTestId('certificate-receipt');expect(f.acquire).toHaveBeenCalledOnce();expect(f.publish).not.toHaveBeenCalled();expect(screen.getByTestId('flow-status').getAttribute('data-stage')).toBe('complete')})
