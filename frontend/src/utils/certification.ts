@@ -1,4 +1,4 @@
-import { AuthFetch, Certificate, Hash, IdentityClient, Utils, WalletClient, AcquireCertificateResult } from '@bsv/sdk'
+import { AuthFetch, Certificate, Hash, IdentityClient, Utils, WalletClient, AcquireCertificateResult, type WalletInterface } from '@bsv/sdk'
 import { getBaseUrl, getBackendUrl } from './getBackendUrl'
 export class FlowError extends Error {}
 export type Family = 'email' | 'x' | 'discord'
@@ -43,36 +43,75 @@ export async function loadMetadata(): Promise<Metadata> {
   } catch { throw new FlowError('The certification service could not be checked. Retry service check.') }
   finally { clearTimeout(timeout) }
 }
+export function createTerraIssuerClient(activeWallet: WalletInterface, issuer: string) {
+  type AuthWallet = Pick<WalletInterface, 'getPublicKey' | 'createHmac' | 'verifyHmac' | 'createSignature' | 'verifySignature'>
+  let subject: string | undefined
+  const denied = () => new FlowError('This verification only requests access to your wallet identity.')
+  const requireProtocol = (args: { protocolID: [number, string]; counterparty?: string }, name: string, peer: string) => {
+    if (args.protocolID[0] !== 2 || args.protocolID[1] !== name || args.counterparty !== peer) throw denied()
+  }
+  const authWallet: AuthWallet = {
+    async getPublicKey(args, originator) {
+      if (args.identityKey !== true || args.protocolID !== undefined || args.keyID !== undefined || args.counterparty !== undefined) throw denied()
+      const identity = await activeWallet.getPublicKey(args, originator)
+      if (subject !== undefined && subject !== identity.publicKey) throw new FlowError('Your wallet changed during verification. Open the original Terra wallet to continue.')
+      subject = identity.publicKey
+      return identity
+    },
+    async createHmac(args, originator) {
+      requireProtocol(args, 'server hmac', 'self')
+      return await activeWallet.createHmac(args, originator)
+    },
+    async verifyHmac(args, originator) {
+      requireProtocol(args, 'server hmac', 'self')
+      return await activeWallet.verifyHmac(args, originator)
+    },
+    async createSignature(args, originator) {
+      requireProtocol(args, 'auth message signature', issuer)
+      return await activeWallet.createSignature(args, originator)
+    },
+    async verifySignature(args, originator) {
+      requireProtocol(args, 'auth message signature', issuer)
+      return await activeWallet.verifySignature(args, originator)
+    }
+  }
+  // AuthFetch expects a full WalletInterface. Its Terra issuer can only use the
+  // BRC-103 methods above. The other methods are deliberately absent, including
+  // the spending and certificate disclosure paths AuthFetch also supports.
+  return new AuthFetch(authWallet as WalletInterface)
+}
+
 const terraVisitDependencies = {
-  identity: async () => (await wallet.getPublicKey({ identityKey: true })).publicKey,
   origin: () => window.location.origin,
-  createClient: (): Pick<AuthFetch, 'fetch'> => new AuthFetch(wallet)
+  createClient: (issuer: string): Pick<AuthFetch, 'fetch'> => createTerraIssuerClient(wallet, issuer)
 }
 
 export function createTerraVisitAuth(deps = terraVisitDependencies) {
-  let session: { subject: string; issuer: string; origin: string; client: Pick<AuthFetch, 'fetch'> } | undefined
+  let session: { issuer: string; origin: string; client: Pick<AuthFetch, 'fetch'> } | undefined
   return {
     clear: () => { session = undefined },
     async fetch(metadata: Metadata, url: string, options: Parameters<AuthFetch['fetch']>[1]): Promise<Response> {
       const origin = deps.origin()
       const target = new URL(url)
       if (metadata.issuer.network !== 'ttn' || origin !== 'https://staging.socialcert.net' ||
-          target.origin !== 'https://staging-backend.socialcert.net' ||
+          target.origin !== 'https://staging-backend.socialcert.net' || target.username || target.password ||
+          target.search || target.hash || options?.method !== 'POST' ||
           !['/handleEmailVerification', '/terraCertificateReceipt'].includes(target.pathname)) {
         session = undefined
         throw new FlowError('Open the Terra verification service to continue.')
       }
-      const subject = await deps.identity()
       const issuer = metadata.issuer.publicKey
-      if (!session || session.subject !== subject || session.issuer !== issuer || session.origin !== origin) {
-        session = { subject, issuer, origin, client: deps.createClient() }
+      if (!session || session.issuer !== issuer || session.origin !== origin) {
+        session = { issuer, origin, client: deps.createClient(issuer) }
       }
       const active = session
       try {
+        // The SDK asks for identity once per peer and uses the current wallet
+        // to sign every request and verify the reply. A different profile
+        // cannot complete either half of the prior profile's session.
         const response = await active.client.fetch(url, options)
-        const currentSubject = await deps.identity()
-        if (session !== active || deps.origin() !== origin || currentSubject !== subject) {
-          throw new FlowError('Your wallet changed during this request. Open the original Terra wallet to continue.')
+        if (session !== active || deps.origin() !== origin) {
+          throw new FlowError('Your wallet changed during verification. Open the original Terra wallet to continue.')
         }
         if (response.headers.get('x-bsv-auth-identity-key') !== issuer) {
           throw new FlowError('The Terra issuer could not be verified. Check the connection before continuing.')

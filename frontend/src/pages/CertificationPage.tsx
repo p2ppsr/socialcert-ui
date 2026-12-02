@@ -37,6 +37,16 @@ export default function CertificationPage({family}: {family: Family}) {
   }
   const finish = async (values: Record<string,string>, reveal: boolean, attemptId?: string) => {setFields(values);await attempt.current.finish(values,reveal,setStage,attemptId)}
   useEffect(()=>{void checkService();const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer)},[family])
+  useEffect(() => {
+    const clear = terraVisitAuth.current.clear
+    window.addEventListener('pagehide', clear)
+    document.addEventListener('walletstatechange', clear)
+    return () => {
+      clear()
+      window.removeEventListener('pagehide', clear)
+      document.removeEventListener('walletstatechange', clear)
+    }
+  }, [family])
   useEffect(()=>{
     if(family==='email' || callbackStarted.current) return
     callbackStarted.current=true
@@ -146,6 +156,7 @@ export default function CertificationPage({family}: {family: Family}) {
   const resetTerra = () => {
     if (!terraAttempt || !c.checked) return
     clearTerraAttempt(localStorage, terraAttempt)
+    terraVisitAuth.current.clear()
     setTerraAttempt(null)
     attempt.current = new CertificateAttempt(family)
     setSentEmail('')

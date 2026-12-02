@@ -66,40 +66,50 @@ describe('Terra certificate recovery after reopening', () => {
 describe('Terra authentication within a single verification visit', () => {
   const emailUrl = 'https://staging-backend.socialcert.net/handleEmailVerification'
   const receiptUrl = 'https://staging-backend.socialcert.net/terraCertificateReceipt'
-  it('reuses one authenticated session for send, verify, and receipt, and resets across wallets or issuers', async () => {
+  it('reuses the authenticated visit client, then starts a fresh visit after context changes', async () => {
     const { metadata } = fixture()
-    let subject = 'profile-one'
     let issuer = metadata.issuer.publicKey
     let origin = 'https://staging.socialcert.net'
     const fetch = vi.fn(async () => new Response('{}', { headers: { 'x-bsv-auth-identity-key': issuer } }))
     const createClient = vi.fn(() => ({ fetch }))
-    const visit = createTerraVisitAuth({ identity: async () => subject, origin: () => origin, createClient })
+    const visit = createTerraVisitAuth({ origin: () => origin, createClient })
     await visit.fetch(metadata, emailUrl, { method: 'POST' })
     await visit.fetch(metadata, emailUrl, { method: 'POST' })
     await visit.fetch(metadata, receiptUrl, { method: 'POST' })
     expect(createClient).toHaveBeenCalledTimes(1)
-    subject = 'profile-two'
+    visit.clear()
     await visit.fetch(metadata, receiptUrl, { method: 'POST' })
     expect(createClient).toHaveBeenCalledTimes(2)
     issuer = 'other-test-issuer'
     await visit.fetch({ ...metadata, issuer: { ...metadata.issuer, publicKey: issuer } }, receiptUrl, { method: 'POST' })
     expect(createClient).toHaveBeenCalledTimes(3)
+    expect(createClient).toHaveBeenLastCalledWith(issuer)
     origin = 'https://socialcert.net'
     await expect(visit.fetch(metadata, receiptUrl, { method: 'POST' })).rejects.toThrow(/Open the Terra verification service/)
     expect(fetch).toHaveBeenCalledTimes(5)
   })
-  it('discards a response if the wallet changes before it arrives or the response issuer is wrong', async () => {
+  it('discards a response after a wallet context event or from a different issuer', async () => {
     const { metadata } = fixture()
-    let subject = 'profile-one'
     const fetch = vi.fn(async () => new Response('{}', { headers: { 'x-bsv-auth-identity-key': 'wrong-issuer' } }))
+    const createClient = vi.fn(() => ({ fetch }))
+    const visit = createTerraVisitAuth({ origin: () => 'https://staging.socialcert.net', createClient })
     fetch.mockImplementationOnce(async () => {
-      subject = 'profile-two'
+      visit.clear()
       return new Response('{}', { headers: { 'x-bsv-auth-identity-key': metadata.issuer.publicKey } })
     })
-    const createClient = vi.fn(() => ({ fetch }))
-    const visit = createTerraVisitAuth({ identity: async () => subject, origin: () => 'https://staging.socialcert.net', createClient })
     await expect(visit.fetch(metadata, emailUrl, { method: 'POST' })).rejects.toThrow(/wallet changed/)
     await expect(visit.fetch(metadata, receiptUrl, { method: 'POST' })).rejects.toThrow(/issuer could not be verified/)
     expect(createClient).toHaveBeenCalledTimes(2)
+  })
+  it('keeps email verification scoped to the exact service and routes', async () => {
+    const { metadata } = fixture()
+    const createClient = vi.fn(() => ({ fetch: vi.fn() }))
+    const visit = createTerraVisitAuth({ origin: () => 'https://staging.socialcert.net', createClient })
+    const options = { method: 'POST' }
+    await expect(visit.fetch(metadata, emailUrl, { method: 'GET' })).rejects.toThrow(/Open the Terra verification service/)
+    await expect(visit.fetch(metadata, emailUrl + '?unapproved=true', options)).rejects.toThrow(/Open the Terra verification service/)
+    await expect(visit.fetch(metadata, 'https://staging-backend.socialcert.net/signCertificate', options)).rejects.toThrow(/Open the Terra verification service/)
+    await expect(visit.fetch({ ...metadata, issuer: { ...metadata.issuer, network: 'main' } }, emailUrl, options)).rejects.toThrow(/Open the Terra verification service/)
+    expect(createClient).not.toHaveBeenCalled()
   })
 })
