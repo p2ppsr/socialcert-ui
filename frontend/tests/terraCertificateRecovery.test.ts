@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { families, type Metadata } from '../src/utils/certification'
+import { createTerraVisitAuth, families, type Metadata } from '../src/utils/certification'
 import { checkTerraCertificate, clearTerraAttempt, readTerraAttempt, writeTerraAttempt } from '../src/utils/terraCertificateRecovery'
 
 const attemptId = '1653af41-9358-427e-80ea-1d7bab7e7f12'
@@ -34,7 +34,7 @@ describe('Terra certificate recovery after reopening', () => {
     const { deps, certificate, metadata } = fixture()
     writeTerraAttempt(storage, attemptId)
     expect([...contents.values()]).toEqual([attemptId])
-    expect(await checkTerraCertificate(readTerraAttempt(storage)!, metadata, false, deps)).toEqual({ state: 'saved', certificate })
+    expect(await checkTerraCertificate(readTerraAttempt(storage)!, metadata, { deps })).toEqual({ state: 'saved', certificate })
     expect(deps.restore).not.toHaveBeenCalled()
     expect(deps.acquire).not.toHaveBeenCalled()
     expect(deps.publish).not.toHaveBeenCalled()
@@ -44,20 +44,62 @@ describe('Terra certificate recovery after reopening', () => {
   it('only saves after explicit approval and confirms the same original after a lost import response', async () => {
     const { deps, certificate, metadata } = fixture()
     deps.stored.mockResolvedValueOnce(false)
-    expect(await checkTerraCertificate(attemptId, metadata, false, deps)).toEqual({ state: 'restore' })
+    expect(await checkTerraCertificate(attemptId, metadata, { deps })).toEqual({ state: 'restore' })
     expect(deps.restore).not.toHaveBeenCalled()
     deps.stored.mockResolvedValueOnce(false)
     deps.restore.mockRejectedValueOnce(new Error('simulated lost import response'))
-    expect(await checkTerraCertificate(attemptId, metadata, true, deps)).toEqual({ state: 'saved', certificate })
+    expect(await checkTerraCertificate(attemptId, metadata, { restore: true, deps })).toEqual({ state: 'saved', certificate })
     expect(deps.restore).toHaveBeenCalledWith(certificate, { email: 'keyring-fixture' })
     expect(deps.acquire).not.toHaveBeenCalled()
   })
   it('refuses changed wallet and unverifiable receipt before import', async () => {
     const { deps, metadata } = fixture()
     deps.identity.mockResolvedValueOnce('wallet-fixture').mockResolvedValueOnce('different-wallet')
-    await expect(checkTerraCertificate(attemptId, metadata, true, deps)).rejects.toThrow(/original Terra wallet/)
+    await expect(checkTerraCertificate(attemptId, metadata, { restore: true, deps })).rejects.toThrow(/original Terra wallet/)
     deps.verify.mockResolvedValueOnce(false)
-    await expect(checkTerraCertificate(attemptId, metadata, true, deps)).rejects.toThrow(/could not be verified/)
+    await expect(checkTerraCertificate(attemptId, metadata, { restore: true, deps })).rejects.toThrow(/could not be verified/)
     expect(deps.restore).not.toHaveBeenCalled()
+  })
+})
+
+
+describe('Terra authentication within a single verification visit', () => {
+  const emailUrl = 'https://staging-backend.socialcert.net/handleEmailVerification'
+  const receiptUrl = 'https://staging-backend.socialcert.net/terraCertificateReceipt'
+  it('reuses one authenticated session for send, verify, and receipt, and resets across wallets or issuers', async () => {
+    const { metadata } = fixture()
+    let subject = 'profile-one'
+    let issuer = metadata.issuer.publicKey
+    let origin = 'https://staging.socialcert.net'
+    const fetch = vi.fn(async () => new Response('{}', { headers: { 'x-bsv-auth-identity-key': issuer } }))
+    const createClient = vi.fn(() => ({ fetch }))
+    const visit = createTerraVisitAuth({ identity: async () => subject, origin: () => origin, createClient })
+    await visit.fetch(metadata, emailUrl, { method: 'POST' })
+    await visit.fetch(metadata, emailUrl, { method: 'POST' })
+    await visit.fetch(metadata, receiptUrl, { method: 'POST' })
+    expect(createClient).toHaveBeenCalledTimes(1)
+    subject = 'profile-two'
+    await visit.fetch(metadata, receiptUrl, { method: 'POST' })
+    expect(createClient).toHaveBeenCalledTimes(2)
+    issuer = 'other-test-issuer'
+    await visit.fetch({ ...metadata, issuer: { ...metadata.issuer, publicKey: issuer } }, receiptUrl, { method: 'POST' })
+    expect(createClient).toHaveBeenCalledTimes(3)
+    origin = 'https://socialcert.net'
+    await expect(visit.fetch(metadata, receiptUrl, { method: 'POST' })).rejects.toThrow(/Open the Terra verification service/)
+    expect(fetch).toHaveBeenCalledTimes(5)
+  })
+  it('discards a response if the wallet changes before it arrives or the response issuer is wrong', async () => {
+    const { metadata } = fixture()
+    let subject = 'profile-one'
+    const fetch = vi.fn(async () => new Response('{}', { headers: { 'x-bsv-auth-identity-key': 'wrong-issuer' } }))
+    fetch.mockImplementationOnce(async () => {
+      subject = 'profile-two'
+      return new Response('{}', { headers: { 'x-bsv-auth-identity-key': metadata.issuer.publicKey } })
+    })
+    const createClient = vi.fn(() => ({ fetch }))
+    const visit = createTerraVisitAuth({ identity: async () => subject, origin: () => 'https://staging.socialcert.net', createClient })
+    await expect(visit.fetch(metadata, emailUrl, { method: 'POST' })).rejects.toThrow(/wallet changed/)
+    await expect(visit.fetch(metadata, receiptUrl, { method: 'POST' })).rejects.toThrow(/issuer could not be verified/)
+    expect(createClient).toHaveBeenCalledTimes(2)
   })
 })

@@ -43,8 +43,56 @@ export async function loadMetadata(): Promise<Metadata> {
   } catch { throw new FlowError('The certification service could not be checked. Retry service check.') }
   finally { clearTimeout(timeout) }
 }
-export async function request(family: Family, data: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const response = await new AuthFetch(wallet).fetch(getBackendUrl(family), {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)})
+const terraVisitDependencies = {
+  identity: async () => (await wallet.getPublicKey({ identityKey: true })).publicKey,
+  origin: () => window.location.origin,
+  createClient: (): Pick<AuthFetch, 'fetch'> => new AuthFetch(wallet)
+}
+
+export function createTerraVisitAuth(deps = terraVisitDependencies) {
+  let session: { subject: string; issuer: string; origin: string; client: Pick<AuthFetch, 'fetch'> } | undefined
+  return {
+    clear: () => { session = undefined },
+    async fetch(metadata: Metadata, url: string, options: Parameters<AuthFetch['fetch']>[1]): Promise<Response> {
+      const origin = deps.origin()
+      const target = new URL(url)
+      if (metadata.issuer.network !== 'ttn' || origin !== 'https://staging.socialcert.net' ||
+          target.origin !== 'https://staging-backend.socialcert.net' ||
+          !['/handleEmailVerification', '/terraCertificateReceipt'].includes(target.pathname)) {
+        session = undefined
+        throw new FlowError('Open the Terra verification service to continue.')
+      }
+      const subject = await deps.identity()
+      const issuer = metadata.issuer.publicKey
+      if (!session || session.subject !== subject || session.issuer !== issuer || session.origin !== origin) {
+        session = { subject, issuer, origin, client: deps.createClient() }
+      }
+      const active = session
+      try {
+        const response = await active.client.fetch(url, options)
+        const currentSubject = await deps.identity()
+        if (session !== active || deps.origin() !== origin || currentSubject !== subject) {
+          throw new FlowError('Your wallet changed during this request. Open the original Terra wallet to continue.')
+        }
+        if (response.headers.get('x-bsv-auth-identity-key') !== issuer) {
+          throw new FlowError('The Terra issuer could not be verified. Check the connection before continuing.')
+        }
+        return response
+      } catch (error) {
+        if (session === active) session = undefined
+        throw error
+      }
+    }
+  }
+}
+
+export type TerraVisitAuth = ReturnType<typeof createTerraVisitAuth>
+
+export async function request(family: Family, data: Record<string, unknown>,
+  terra?: { metadata: Metadata; auth: TerraVisitAuth }): Promise<Record<string, unknown>> {
+  const url = getBackendUrl(family)
+  const options = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }
+  const response = terra ? await terra.auth.fetch(terra.metadata, url, options) : await new AuthFetch(wallet).fetch(url, options)
   const result = await response.json()
   if (!response.ok || result?.status === 'error') {
     if (result?.code === 'ERR_TEST_RECIPIENT') throw new FlowError('Use a QA inbox that has been enabled for Terra testing.')

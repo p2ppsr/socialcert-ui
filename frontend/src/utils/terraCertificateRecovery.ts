@@ -1,5 +1,5 @@
-import { AuthFetch, type AcquireCertificateResult } from '@bsv/sdk'
-import { type Metadata, families, FlowError, liveDeps, requireFamily, requireWalletNetwork, sameFields, wallet } from './certification'
+import type { AcquireCertificateResult } from '@bsv/sdk'
+import { type Metadata, type TerraVisitAuth, createTerraVisitAuth, families, FlowError, liveDeps, requireFamily, requireWalletNetwork, sameFields, wallet } from './certification'
 import { getBaseUrl } from './getBackendUrl'
 
 const attemptKey = 'socialcert-terra-email-attempt'
@@ -24,13 +24,13 @@ type RecoveryResult =
 
 const recoveryDeps = {
   ...liveDeps,
-  receipt: async (attemptId: string, issuer: string) => {
-    const response = await new AuthFetch(wallet).fetch(getBaseUrl() + '/terraCertificateReceipt', {
+  receipt: async (attemptId: string, metadata: Metadata, auth: TerraVisitAuth) => {
+    const response = await auth.fetch(metadata, getBaseUrl() + '/terraCertificateReceipt', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ attemptId })
     })
-    if (!response.ok || response.headers.get('x-bsv-auth-identity-key') !== issuer) {
+    if (!response.ok) {
       throw new FlowError('The issuer could not confirm this request. Check again when your wallet is connected.')
     }
     return await response.json()
@@ -48,8 +48,9 @@ const recoveryDeps = {
   })
 }
 
-export async function checkTerraCertificate(attemptId: string, metadata: Metadata, restore: boolean,
-  deps = recoveryDeps): Promise<RecoveryResult> {
+export async function checkTerraCertificate(attemptId: string, metadata: Metadata,
+  { restore = false, auth = createTerraVisitAuth(), deps = recoveryDeps }:
+    { restore?: boolean; auth?: TerraVisitAuth; deps?: typeof recoveryDeps } = {}): Promise<RecoveryResult> {
   const current = await deps.metadata()
   requireFamily(current, 'email')
   if (current.issuer.network !== 'ttn' || current.issuer.publicKey !== metadata.issuer.publicKey) {
@@ -57,7 +58,7 @@ export async function checkTerraCertificate(attemptId: string, metadata: Metadat
   }
   await requireWalletNetwork(current, deps)
   const subject = await deps.identity()
-  const receipt = await deps.receipt(attemptId, current.issuer.publicKey)
+  const receipt = await deps.receipt(attemptId, current, auth)
   if (await deps.identity() !== subject) throw new FlowError(sessionChanged)
   if (receipt.state === 'verified' || receipt.state === 'unavailable') return { state: receipt.state }
   const certificate = receipt.certificate as AcquireCertificateResult | undefined

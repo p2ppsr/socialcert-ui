@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import Page from '../components/Page'
-import { CertificateAttempt, FlowError, families, Family, loadMetadata, Metadata, networkName, request, requireFamily, requireWalletNetwork, safeError, Stage, wallet } from '../utils/certification'
+import { CertificateAttempt, createTerraVisitAuth, FlowError, families, Family, loadMetadata, Metadata, networkName, request, requireFamily, requireWalletNetwork, safeError, Stage, wallet } from '../utils/certification'
 import { checkTerraCertificate, clearTerraAttempt, readTerraAttempt, writeTerraAttempt } from '../utils/terraCertificateRecovery'
 const paths = {email:'/EmailVerification',x:'/XVerification',discord:'/DiscordVerification'}
 const consentKey = (family: Family) => `socialcert-consent-${family}`
@@ -22,12 +22,13 @@ export default function CertificationPage({family}: {family: Family}) {
   const [recovery,setRecovery] = useState<'check' | 'reverify' | 'verified' | 'restore'>('check')
   const [now,setNow] = useState(Date.now())
   const attempt = useRef(new CertificateAttempt(family))
+  const terraVisitAuth = useRef(createTerraVisitAuth())
   const pending = useRef(false)
   const callbackStarted = useRef(false)
   const [callback] = useState(() => Object.fromEntries(new URLSearchParams(window.location.search)))
   const title = families[family].name
   const terra = window.location.hostname === 'staging.socialcert.net' || metadata?.issuer.network === 'ttn'
-  const checkService = async () => {setError('');try {const data=await loadMetadata();requireFamily(data,family);setMetadata(data)}catch(e){setMetadata(undefined);setError(safeError(e))}}
+  const checkService = async () => {setError('');try {const data=await loadMetadata();requireFamily(data,family);setMetadata(data)}catch(e){terraVisitAuth.current.clear();setMetadata(undefined);setError(safeError(e))}}
   const run = async (operation: () => Promise<void>) => {
     if(pending.current) return
     pending.current=true;setBusy(true);setError('')
@@ -62,7 +63,7 @@ export default function CertificationPage({family}: {family: Family}) {
     if(!metadata)throw new FlowError('Retry the service check before sending a code.')
     if (terra) await requireWalletNetwork(metadata)
     const address=email.trim()
-    const result=await request('email',{email:address,funcAction:'sendEmail'})
+    const result=await request('email',{email:address,funcAction:'sendEmail'}, terra ? { metadata, auth: terraVisitAuth.current } : undefined)
     if(result.emailSentStatus!==true || typeof result.sentEmail!=='string' || !result.sentEmail)throw new FlowError('The service did not confirm delivery. Check the address and try again.')
     setSentEmail(result.sentEmail);setEmail(result.sentEmail);setSentAt(Date.now());setCode('');setStage('idle')
   })
@@ -82,7 +83,8 @@ export default function CertificationPage({family}: {family: Family}) {
       setTerraAttempt(attemptId)
     }
     setStage('verifying')
-    const result=await request('email',{verifyEmail:sentEmail,verificationCode:code,funcAction:'verifyCode',...(attemptId ? { attemptId } : {})})
+    const result=await request('email',{verifyEmail:sentEmail,verificationCode:code,funcAction:'verifyCode',...(attemptId ? { attemptId } : {})},
+      terra && metadata ? { metadata, auth: terraVisitAuth.current } : undefined)
     if (result.verificationStatus !== true) {
       if (attemptId && recovery !== 'reverify') { clearTerraAttempt(localStorage, attemptId); setTerraAttempt(null) }
       setStage('idle')
@@ -95,7 +97,7 @@ export default function CertificationPage({family}: {family: Family}) {
   })
   const checkCertificate = (restore = false) => run(async () => {
     if (!terraAttempt || !metadata) throw new FlowError('Retry the service check before checking the certificate.')
-    const result = await checkTerraCertificate(terraAttempt, metadata, restore)
+    const result = await checkTerraCertificate(terraAttempt, metadata, { restore, auth: terraVisitAuth.current })
     if (result.state === 'saved') {
       attempt.current.certificate = result.certificate
       attempt.current.checked = true
@@ -110,7 +112,7 @@ export default function CertificationPage({family}: {family: Family}) {
   })
   const finishVerifiedCertificate = () => run(async () => {
     if (!terraAttempt || !metadata) throw new FlowError('Retry the service check before saving.')
-    const result = await checkTerraCertificate(terraAttempt, metadata, false)
+    const result = await checkTerraCertificate(terraAttempt, metadata, { auth: terraVisitAuth.current })
     if (result.state !== 'verified') {
       setRecovery(result.state === 'restore' ? 'restore' : 'check')
       throw new FlowError('This request changed. Check the original certificate before continuing.')
