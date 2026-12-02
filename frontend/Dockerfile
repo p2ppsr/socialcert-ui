@@ -12,6 +12,7 @@ RUN node -e "require('fs').writeFileSync('/app/build/release.json',JSON.stringif
 
 # Stage 2: Serve with Nginx
 FROM docker.io/library/nginx:1.31.9-alpine-slim@sha256:5bfced78d24d644270bedb0a9968697042e38d5c03fb6354603df025279c1cbe
+RUN apk add --no-cache libcrypto3=3.5.10-r0 libssl3=3.5.10-r0
 ARG SOURCE_COMMIT=development
 LABEL org.opencontainers.image.revision=${SOURCE_COMMIT}
 EXPOSE 80
