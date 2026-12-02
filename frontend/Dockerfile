@@ -11,7 +11,7 @@ RUN npm run build
 RUN node -e "require('fs').writeFileSync('/app/build/release.json',JSON.stringify({sourceCommit:process.env.SOURCE_COMMIT,version:require('./package.json').version}))"
 
 # Stage 2: Serve with Nginx
-FROM docker.io/library/nginx:1.31.9@sha256:84f7876d21d154885f99554d7ae325d8c2213f9169726ea7ab60642f2573a787
+FROM docker.io/library/nginx:1.31.9-alpine-slim@sha256:5bfced78d24d644270bedb0a9968697042e38d5c03fb6354603df025279c1cbe
 ARG SOURCE_COMMIT=development
 LABEL org.opencontainers.image.revision=${SOURCE_COMMIT}
 EXPOSE 80
