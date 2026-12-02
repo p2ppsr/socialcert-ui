@@ -35,10 +35,13 @@ export async function loadMetadata(): Promise<Metadata> {
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 8000)
   try {
-    const response = await fetch(getBaseUrl() + '/metadata', {cache: 'no-store', signal: controller.signal})
+    const terra = window.location.hostname === 'staging.socialcert.net'
+    const response = await fetch(getBaseUrl() + '/metadata', {
+      cache: 'no-store', signal: controller.signal, ...(terra && { redirect: 'error' })
+    })
     if (!response.ok) throw new FlowError('The certification service is unavailable. Retry service check.')
     const data = validateMetadata(await response.json())
-    if (window.location.hostname === 'staging.socialcert.net' && data.issuer.network !== 'ttn') throw new FlowError('The test service is on the wrong network.')
+    if (terra && data.issuer.network !== 'ttn') throw new FlowError('The test service is on the wrong network.')
     return data
   } catch { throw new FlowError('The certification service could not be checked. Retry service check.') }
   finally { clearTimeout(timeout) }
@@ -109,7 +112,9 @@ export function createTerraVisitAuth(deps = terraVisitDependencies) {
         // The SDK asks for identity once per peer and uses the current wallet
         // to sign every request and verify the reply. A different profile
         // cannot complete either half of the prior profile's session.
-        const response = await active.client.fetch(url, options)
+        const response = await active.client.fetch(url, {
+          ...options, allowPayments: false, expectedIdentityKey: issuer, requireMutualAuth: true
+        })
         if (session !== active || deps.origin() !== origin) {
           throw new FlowError('Your wallet changed during verification. Open the original Terra wallet to continue.')
         }

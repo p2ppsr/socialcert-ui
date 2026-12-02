@@ -77,6 +77,9 @@ describe('Terra authentication within a single verification visit', () => {
     await visit.fetch(metadata, emailUrl, { method: 'POST' })
     await visit.fetch(metadata, receiptUrl, { method: 'POST' })
     expect(createClient).toHaveBeenCalledTimes(1)
+    expect(fetch).toHaveBeenLastCalledWith(receiptUrl, {
+      method: 'POST', allowPayments: false, expectedIdentityKey: issuer, requireMutualAuth: true
+    })
     visit.clear()
     await visit.fetch(metadata, receiptUrl, { method: 'POST' })
     expect(createClient).toHaveBeenCalledTimes(2)
