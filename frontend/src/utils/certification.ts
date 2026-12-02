@@ -59,7 +59,7 @@ export interface FlowDeps {
   identity: () => Promise<string>
   network: () => Promise<'mainnet' | 'testnet'>
   headerAt?: (height: number) => Promise<string>
-  acquire: (issuer: string, type: string, fields: Record<string,string>) => Promise<AcquireCertificateResult>
+  acquire: (issuer: string, type: string, fields: Record<string,string>, terraAttemptId?: string) => Promise<AcquireCertificateResult>
   verify: (certificate: AcquireCertificateResult) => Promise<boolean>
   stored: (certificate: AcquireCertificateResult) => Promise<boolean>
   publish: (certificate: AcquireCertificateResult, fields: string[]) => Promise<{status: string}>
@@ -69,7 +69,11 @@ export const liveDeps: FlowDeps = {
   identity: async () => (await wallet.getPublicKey({identityKey: true})).publicKey,
   network: async () => (await wallet.getNetwork()).network,
   headerAt: async height => (await wallet.getHeaderForHeight({height})).header,
-  acquire: (issuer, type, fields) => wallet.acquireCertificate({certifier: issuer, certifierUrl: getBaseUrl(), type, acquisitionProtocol: 'issuance', fields}),
+  acquire: (issuer, type, fields, terraAttemptId) => wallet.acquireCertificate({
+    certifier: issuer,
+    certifierUrl: getBaseUrl() + (terraAttemptId ? '/terraAttempts/' + encodeURIComponent(terraAttemptId) : ''),
+    type, acquisitionProtocol: 'issuance', fields
+  }),
   verify: certificate => Certificate.fromObject(certificate).verify(),
   stored: async certificate => {
     for(let offset=0;offset<10000;offset+=100){
@@ -103,7 +107,7 @@ export class CertificateAttempt {
   published = false
   publicationAttempted = false
   constructor(readonly family: Family, readonly deps: FlowDeps = liveDeps) {}
-  async finish(fields: Record<string,string>, reveal: boolean, stage: (value: Stage) => void) {
+  async finish(fields: Record<string,string>, reveal: boolean, stage: (value: Stage) => void, terraAttemptId?: string) {
     if (this.busy) return
     this.busy = true
     try {
@@ -117,7 +121,7 @@ export class CertificateAttempt {
         if (this.attempted) throw new FlowError('Issuance could not be confirmed. Check your wallet before starting again; this page will not issue another certificate automatically.')
         this.attempted = true
         stage('issuing')
-        this.certificate = await this.deps.acquire(metadata.issuer.publicKey, expected.type, fields)
+        this.certificate = await this.deps.acquire(metadata.issuer.publicKey, expected.type, fields, terraAttemptId)
       }
       const c = this.certificate
       if (c.certifier !== metadata.issuer.publicKey || c.type !== expected.type || c.subject !== subject || !sameFields(Object.keys(c.fields), [...expected.fields]) || !c.signature || !(await this.deps.verify(c)) || !(await this.deps.stored(c))) throw new FlowError('The wallet receipt could not be validated. Check your wallet; no additional certificate will be issued by retrying the receipt check.')

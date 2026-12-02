@@ -14,3 +14,7 @@ At `staging.socialcert.net`, use a Terra Testnet wallet and an enabled QA inbox.
 ## License
 
 The license for the code in this repository is the Open BSV License.
+
+### Continuing a Terra certificate request
+
+After entering the code, return to **Verify Email** and choose **Check certificate status** if the app closes or the response is lost. The site remembers only an opaque request ID. Check with the Terra wallet that started the request. If the issuer has the original certificate and the wallet does not, choose **Save original certificate** to continue. Issuance stays private on Terra.
