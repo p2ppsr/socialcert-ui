@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import Page from '../components/Page'
-import { CertificateAttempt, FlowError, families, Family, loadMetadata, Metadata, request, requireFamily, safeError, Stage, wallet } from '../utils/certification'
+import { CertificateAttempt, createTerraVisitAuth, FlowError, families, Family, loadMetadata, Metadata, networkName, request, requireFamily, requireWalletNetwork, safeError, Stage, wallet } from '../utils/certification'
+import { checkTerraCertificate, clearTerraAttempt, readTerraAttempt, writeTerraAttempt } from '../utils/terraCertificateRecovery'
 const paths = {email:'/EmailVerification',x:'/XVerification',discord:'/DiscordVerification'}
 const consentKey = (family: Family) => `socialcert-consent-${family}`
 export default function CertificationPage({family}: {family: Family}) {
@@ -15,21 +16,37 @@ export default function CertificationPage({family}: {family: Family}) {
   const [consent,setConsent] = useState(false)
   const [fields,setFields] = useState<Record<string,string>>()
   const [sentAt,setSentAt] = useState(0)
+  const [terraAttempt,setTerraAttempt] = useState(() => {
+    try { return family === 'email' ? readTerraAttempt(localStorage) : null } catch { return null }
+  })
+  const [recovery,setRecovery] = useState<'check' | 'reverify' | 'verified' | 'restore'>('check')
   const [now,setNow] = useState(Date.now())
   const attempt = useRef(new CertificateAttempt(family))
+  const terraVisitAuth = useRef(createTerraVisitAuth())
   const pending = useRef(false)
   const callbackStarted = useRef(false)
   const [callback] = useState(() => Object.fromEntries(new URLSearchParams(window.location.search)))
   const title = families[family].name
-  const checkService = async () => {setError('');try {const data=await loadMetadata();requireFamily(data,family);setMetadata(data)}catch(e){setMetadata(undefined);setError(safeError(e))}}
+  const terra = window.location.hostname === 'staging.socialcert.net' || metadata?.issuer.network === 'ttn'
+  const checkService = async () => {setError('');try {const data=await loadMetadata();requireFamily(data,family);setMetadata(data)}catch(e){terraVisitAuth.current.clear();setMetadata(undefined);setError(safeError(e))}}
   const run = async (operation: () => Promise<void>) => {
     if(pending.current) return
     pending.current=true;setBusy(true);setError('')
     try {await operation()}catch(e){setError(safeError(e));if(!attempt.current.checked)setStage('error')}
     finally {pending.current=false;setBusy(false)}
   }
-  const finish = async (values: Record<string,string>, reveal: boolean) => {setFields(values);await attempt.current.finish(values,reveal,setStage)}
+  const finish = async (values: Record<string,string>, reveal: boolean, attemptId?: string) => {setFields(values);await attempt.current.finish(values,reveal,setStage,attemptId)}
   useEffect(()=>{void checkService();const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer)},[family])
+  useEffect(() => {
+    const clear = terraVisitAuth.current.clear
+    window.addEventListener('pagehide', clear)
+    document.addEventListener('walletstatechange', clear)
+    return () => {
+      clear()
+      window.removeEventListener('pagehide', clear)
+      document.removeEventListener('walletstatechange', clear)
+    }
+  }, [family])
   useEffect(()=>{
     if(family==='email' || callbackStarted.current) return
     callbackStarted.current=true
@@ -54,16 +71,65 @@ export default function CertificationPage({family}: {family: Family}) {
   },[family,callback])
   const send = () => run(async()=>{
     if(!metadata)throw new FlowError('Retry the service check before sending a code.')
+    if (terra) await requireWalletNetwork(metadata)
     const address=email.trim()
-    const result=await request('email',{email:address,funcAction:'sendEmail'})
+    const result=await request('email',{email:address,funcAction:'sendEmail'}, terra ? { metadata, auth: terraVisitAuth.current } : undefined)
     if(result.emailSentStatus!==true || typeof result.sentEmail!=='string' || !result.sentEmail)throw new FlowError('The service did not confirm delivery. Check the address and try again.')
     setSentEmail(result.sentEmail);setEmail(result.sentEmail);setSentAt(Date.now());setCode('');setStage('idle')
   })
   const verify = () => run(async()=>{
+    if (terra) {
+      if (!metadata) throw new FlowError('Retry the service check before verifying the code.')
+      await requireWalletNetwork(metadata)
+    }
+    let attemptId: string | undefined
+    if (terra) {
+      const current = readTerraAttempt(localStorage)
+      if (current && (current !== terraAttempt || recovery !== 'reverify')) {
+        throw new FlowError('Check the existing certificate request before verifying again.')
+      }
+      attemptId = current ?? crypto.randomUUID()
+      writeTerraAttempt(localStorage, attemptId)
+      setTerraAttempt(attemptId)
+    }
     setStage('verifying')
-    const result=await request('email',{verifyEmail:sentEmail,verificationCode:code,funcAction:'verifyCode'})
-    if(result.verificationStatus!==true) {setStage('idle');throw new FlowError('That code was not accepted. Check the code or request a new one; the service controls expiry and attempt limits.')}
-    await finish({email:sentEmail},consent)
+    const result=await request('email',{verifyEmail:sentEmail,verificationCode:code,funcAction:'verifyCode',...(attemptId ? { attemptId } : {})},
+      terra && metadata ? { metadata, auth: terraVisitAuth.current } : undefined)
+    if (result.verificationStatus !== true) {
+      if (attemptId && recovery !== 'reverify') { clearTerraAttempt(localStorage, attemptId); setTerraAttempt(null) }
+      setStage('idle')
+      throw new FlowError('That code was not accepted. Check the code or request a new one; the service controls expiry and attempt limits.')
+    }
+    if (attemptId && result.attemptId !== attemptId) throw new FlowError('The issuer did not confirm this request. Check the original certificate before continuing.')
+    setRecovery('check')
+    if (attemptId) attempt.current = new CertificateAttempt(family)
+    await finish({email:sentEmail},consent,attemptId)
+  })
+  const checkCertificate = (restore = false) => run(async () => {
+    if (!terraAttempt || !metadata) throw new FlowError('Retry the service check before checking the certificate.')
+    const result = await checkTerraCertificate(terraAttempt, metadata, { restore, auth: terraVisitAuth.current })
+    if (result.state === 'saved') {
+      attempt.current.certificate = result.certificate
+      attempt.current.checked = true
+      setStage('complete')
+    } else if (result.state === 'verified' || result.state === 'restore') {
+      setRecovery(result.state)
+      setStage('idle')
+    } else {
+      setRecovery('reverify')
+      setStage('idle')
+    }
+  })
+  const finishVerifiedCertificate = () => run(async () => {
+    if (!terraAttempt || !metadata) throw new FlowError('Retry the service check before saving.')
+    const result = await checkTerraCertificate(terraAttempt, metadata, { auth: terraVisitAuth.current })
+    if (result.state !== 'verified') {
+      setRecovery(result.state === 'restore' ? 'restore' : 'check')
+      throw new FlowError('This request changed. Check the original certificate before continuing.')
+    }
+    attempt.current = new CertificateAttempt(family)
+    setRecovery('check')
+    await finish({ email: email.trim() }, false, terraAttempt)
   })
   const signIn = () => run(async()=>{
     if(!metadata)throw new FlowError('Retry the service check before signing in.')
@@ -86,13 +152,41 @@ export default function CertificationPage({family}: {family: Family}) {
   })
   const c=attempt.current
   const retryReceipt = c.certificate && !c.checked
-  const cooldown=Math.max(0,30-Math.floor((now-sentAt)/1000))
-  return <Page><section className="flow-card"><p className="eyebrow">Account verification</p><h1>Verify your {title} account</h1><p>{family==='email'?'We will send a code to your inbox.':'Sign in with your provider to confirm account control.'} Your certificate is stored in your wallet.</p><p className="status" data-testid="flow-status" data-stage={stage} role="status">{busy ? stage==='issuing'?'Approve certificate issuance in your wallet…':stage==='publishing'?'Approve optional public publication in your wallet…':'Working — check your wallet for any permission request…':stage==='complete'?'Certificate issuance confirmed.':stage==='partial'?'Certificate saved; publication not confirmed.':''}</p>{metadata&&<><p>Service network: {metadata.issuer.network==='main'?'mainnet':'testnet'}</p><p>After verification, issuance is allowed for {Math.ceil(metadata.verification.maxAgeSeconds/60)} minutes using the same wallet and account. Verify again if that window expires. This is an issuance window, not a certificate expiry or a guarantee of ongoing account control.</p></>}{error&&<p className="error" role="alert">{error}</p>}{!metadata&&<button onClick={checkService} disabled={busy}>Retry service check</button>}
-  {!c.attempted && !busy && <label className="consent"><input type="checkbox" data-testid="publication-consent" checked={consent} onChange={e=>setConsent(e.target.checked)}/><span>Also publish my {family==='email'?'email address':'username and profile photo'} for public identity discovery. These attributes will be linked to my wallet identity. Public copies can persist; removal is not guaranteed. Publication may require transaction fees. <Link to="/help">Learn more</Link></span></label>}
-  {!c.attempted && family==='email' && <>{!sentEmail?<form onSubmit={e=>{e.preventDefault();void send()}}><label className="form-group">Email address<input type="email" data-testid="email-address" value={email} onChange={e=>setEmail(e.target.value)} autoComplete="email" inputMode="email" required disabled={busy}/></label><button data-testid="send-code" disabled={busy||!metadata}>Send code</button></form>:<><form onSubmit={e=>{e.preventDefault();void verify()}}><p>Enter the six-digit code sent to {sentEmail}.</p><label className="form-group">Verification code<input data-testid="verification-code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} value={code} onChange={e=>setCode(e.target.value.replace(/[^0-9]/g,''))} required disabled={busy}/></label><button data-testid="verify-code" disabled={busy||code.length!==6}>Verify code</button></form><div className="actions"><button data-testid="resend-code" disabled={busy||cooldown>0} onClick={()=>void send()}>{cooldown>0?`Resend in ${cooldown}s`:'Resend code'}</button><button data-testid="change-address" disabled={busy} onClick={()=>{setSentEmail('');setCode('');setError('');setStage('idle')}}>Change email address</button></div><p>Check your spam folder if the email has not arrived. The service may apply additional sending limits.</p></>}</>}
+  const pendingTerra = terra && !!terraAttempt
+  const resetTerra = () => {
+    if (!terraAttempt || !c.checked) return
+    clearTerraAttempt(localStorage, terraAttempt)
+    terraVisitAuth.current.clear()
+    setTerraAttempt(null)
+    attempt.current = new CertificateAttempt(family)
+    setSentEmail('')
+    setCode('')
+    setError('')
+    setStage('idle')
+    setRecovery('check')
+  }
+  const cooldown=Math.max(0,(terra?60:30)-Math.floor((now-sentAt)/1000))
+  return <Page><section className="flow-card"><p className="eyebrow">Account verification</p><h1>Verify your {title} account</h1><p>{family==='email'?'We will send a code to your inbox.':'Sign in with your provider to confirm account control.'} Your certificate is stored in your wallet.</p>{terra&&<p>Use a configured QA inbox and a Terra Testnet wallet. Your certificate stays private.</p>}<p className="status" data-testid="flow-status" data-stage={stage} role="status">{busy ? stage==='issuing'?'Approve certificate issuance in your wallet…':stage==='publishing'?'Approve optional public publication in your wallet…':'Working — check your wallet for any permission request…':stage==='complete'?'Certificate issuance confirmed.':stage==='partial'?'Certificate saved; publication not confirmed.':''}</p>{metadata&&<><p>Service network: {networkName[metadata.issuer.network]}</p><p>After verification, issuance is allowed for {Math.ceil(metadata.verification.maxAgeSeconds/60)} minutes using the same wallet and account. Verify again if that window expires. This is an issuance window, not a certificate expiry or a guarantee of ongoing account control.</p></>}{error&&<p className="error" role="alert">{error}</p>}{!metadata&&<button onClick={checkService} disabled={busy}>Retry service check</button>}
+  {!terra && !c.attempted && !busy && <label className="consent"><input type="checkbox" data-testid="publication-consent" checked={consent} onChange={e=>setConsent(e.target.checked)}/><span>Also publish my {family==='email'?'email address':'username and profile photo'} for public identity discovery. These attributes will be linked to my wallet identity. Public copies can persist; removal is not guaranteed. Publication may require transaction fees. <Link to="/help">Learn more</Link></span></label>}
+  {((!pendingTerra && !c.attempted) || recovery === 'reverify') && family==='email' && <>{!sentEmail?<form onSubmit={e=>{e.preventDefault();void send()}}><label className="form-group">Email address<input type="email" data-testid="email-address" value={email} onChange={e=>setEmail(e.target.value)} autoComplete="email" inputMode="email" required disabled={busy}/></label><button data-testid="send-code" disabled={busy||!metadata}>Send code</button></form>:<><form onSubmit={e=>{e.preventDefault();void verify()}}><p>Enter the six-digit code sent to {sentEmail}.</p><label className="form-group">Verification code<input data-testid="verification-code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} value={code} onChange={e=>setCode(e.target.value.replace(/[^0-9]/g,''))} required disabled={busy}/></label><button data-testid="verify-code" disabled={busy||code.length!==6}>Verify code</button></form><div className="actions"><button data-testid="resend-code" disabled={busy||cooldown>0} onClick={()=>void send()}>{cooldown>0?`Resend in ${cooldown}s`:'Resend code'}</button><button data-testid="change-address" disabled={busy} onClick={()=>{setSentEmail('');setCode('');setError('');setStage('idle')}}>Change email address</button></div><p>{terra ? 'Use the code from your assigned QA inbox. Ask the test operator if you need help viewing it.' : 'Check your spam folder if the email has not arrived. The service may apply additional sending limits.'}</p></>}</>}
   {!c.attempted && family!=='email' && <button data-testid="oauth-start" disabled={busy||!metadata} onClick={()=>void signIn()}>Sign in with {title}</button>}
   {c.checked&&<div className="receipt" data-testid="certificate-receipt"><h2>Certificate saved in your wallet</h2><p>The issuer signature and wallet inventory were checked. Use your wallet in a compatible app to share certificate attributes when you choose.</p><p data-testid="publication-status">{c.published?'The publication service accepted your public attributes. Discovery in other apps still needs an independent lookup.':c.publicationAttempted?'Publication is unconfirmed. Public copies may already exist; stopping retries does not remove them.':'This attempt has not requested public publication. Your certificate remains in your wallet.'}</p></div>}
-  {(stage==='partial'||retryReceipt)&&fields&&<div className="actions"><button data-testid={c.checked?'retry-publication':'retry-issuance'} disabled={busy} onClick={()=>void run(()=>finish(fields,consent))}>{c.checked?'Retry publication':'Check saved wallet receipt'}</button>{c.checked&&<button disabled={busy} onClick={()=>{setConsent(false);void run(()=>finish(fields,false))}}>Stop retrying publication</button>}</div>}
-  {c.attempted&&!c.certificate&&<p>Issuance outcome is unknown. Check your wallet before starting again. This attempt will not automatically request a second certificate.</p>}
+  {!pendingTerra&&(stage==='partial'||retryReceipt)&&fields&&<div className="actions"><button data-testid={c.checked?'retry-publication':'retry-issuance'} disabled={busy} onClick={()=>void run(()=>finish(fields,consent))}>{c.checked?'Retry publication':'Check saved wallet receipt'}</button>{c.checked&&<button disabled={busy} onClick={()=>{setConsent(false);void run(()=>finish(fields,false))}}>Stop retrying publication</button>}</div>}
+  {!pendingTerra&&c.attempted&&!c.certificate&&<p>Issuance outcome is unknown. Check your wallet before starting again. This attempt will not automatically request a second certificate.</p>}
+  {pendingTerra && !c.checked && <section aria-label="Original certificate request">
+    {recovery === 'check' && <p>Check whether your original request saved the certificate.</p>}
+    {recovery === 'reverify' && <p>The issuer could not confirm verification. Use the original Terra wallet and request a new code for this same request.</p>}
+    {recovery === 'verified' && <form onSubmit={e => { e.preventDefault(); void finishVerifiedCertificate() }}>
+      <p>The code was verified. Enter the same QA inbox to finish saving the certificate.</p>
+      <label className="form-group">QA email address<input type="email" value={email} onChange={e => setEmail(e.target.value)} autoComplete="email" required disabled={busy}/></label>
+      <button disabled={busy || !metadata}>Save certificate</button>
+    </form>}
+    {recovery === 'restore' && <p>The issuer confirmed the original certificate. Save it to this wallet to finish.</p>}
+    <div className="actions">
+      {recovery === 'restore' && <button data-testid="restore-terra-certificate" disabled={busy || !metadata} onClick={() => void checkCertificate(true)}>Save original certificate</button>}
+      <button data-testid="check-terra-certificate" disabled={busy || !metadata} onClick={() => void checkCertificate()}>Check certificate status</button>
+    </div>
+  </section>}
+  {pendingTerra && c.checked && <button disabled={busy} onClick={resetTerra}>Start another verification</button>}
   <div className="actions"><Link to="/" data-testid="start-over">Return to methods</Link><Link to="/help">Privacy and help</Link></div></section></Page>
 }
