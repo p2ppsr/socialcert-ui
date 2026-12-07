@@ -71,7 +71,12 @@ export default function CertificationPage({family}: {family: Family}) {
   },[family,callback])
   const send = () => run(async()=>{
     if(!metadata)throw new FlowError('Retry the service check before sending a code.')
-    if (terra) await requireWalletNetwork(metadata)
+    if (terra) {
+      await requireWalletNetwork(metadata)
+      // The wallet can offer a visit for an identity request before AuthFetch
+      // sends the peer challenge. Both still use the active wallet.
+      await wallet.getPublicKey({ identityKey: true })
+    }
     const address=email.trim()
     const result=await request('email',{email:address,funcAction:'sendEmail'}, terra ? { metadata, auth: terraVisitAuth.current } : undefined)
     if(result.emailSentStatus!==true || typeof result.sentEmail!=='string' || !result.sentEmail)throw new FlowError('The service did not confirm delivery. Check the address and try again.')
@@ -166,7 +171,19 @@ export default function CertificationPage({family}: {family: Family}) {
     setRecovery('check')
   }
   const cooldown=Math.max(0,(terra?60:30)-Math.floor((now-sentAt)/1000))
-  return <Page><section className="flow-card"><p className="eyebrow">Account verification</p><h1>Verify your {title} account</h1><p>{family==='email'?'We will send a code to your inbox.':'Sign in with your provider to confirm account control.'} Your certificate is stored in your wallet.</p>{terra&&<p>Use a configured QA inbox and a Terra Testnet wallet. Your certificate stays private.</p>}<p className="status" data-testid="flow-status" data-stage={stage} role="status">{busy ? stage==='issuing'?'Approve certificate issuance in your wallet…':stage==='publishing'?'Approve optional public publication in your wallet…':'Working — check your wallet for any permission request…':stage==='complete'?'Certificate issuance confirmed.':stage==='partial'?'Certificate saved; publication not confirmed.':''}</p>{metadata&&<><p>Service network: {networkName[metadata.issuer.network]}</p><p>After verification, issuance is allowed for {Math.ceil(metadata.verification.maxAgeSeconds/60)} minutes using the same wallet and account. Verify again if that window expires. This is an issuance window, not a certificate expiry or a guarantee of ongoing account control.</p></>}{error&&<p className="error" role="alert">{error}</p>}{!metadata&&<button onClick={checkService} disabled={busy}>Retry service check</button>}
+  const status = busy
+    ? stage === 'issuing' ? 'Approve saving the certificate in your wallet.'
+      : stage === 'publishing' ? 'Approve public sharing in your wallet.'
+        : 'Check your wallet for an approval request.'
+    : stage === 'complete' ? 'Certificate issuance confirmed.'
+      : stage === 'partial' ? 'Certificate saved. Public sharing is unconfirmed.' : ''
+  return <Page><section className="flow-card">
+    <h1>{family === 'email' ? 'Verify your email' : `Verify your ${title} account`}</h1>
+    <p>{family === 'email' ? 'Enter your email to get a verification code.' : 'Sign in with your provider to confirm account control.'} Your certificate is saved in your wallet.</p>
+    {terra && <p>Use your assigned QA inbox and a Terra Testnet wallet. Your certificate stays private.</p>}
+    <p className="status" data-testid="flow-status" data-stage={stage} role="status">{status}</p>
+    {error && <p className="error" role="alert">{error}</p>}
+    {!metadata && <button onClick={checkService} disabled={busy}>Retry service check</button>}
   {!terra && !c.attempted && !busy && <label className="consent"><input type="checkbox" data-testid="publication-consent" checked={consent} onChange={e=>setConsent(e.target.checked)}/><span>Also publish my {family==='email'?'email address':'username and profile photo'} for public identity discovery. These attributes will be linked to my wallet identity. Public copies can persist; removal is not guaranteed. Publication may require transaction fees. <Link to="/help">Learn more</Link></span></label>}
   {((!pendingTerra && !c.attempted) || recovery === 'reverify') && family==='email' && <>{!sentEmail?<form onSubmit={e=>{e.preventDefault();void send()}}><label className="form-group">Email address<input type="email" data-testid="email-address" value={email} onChange={e=>setEmail(e.target.value)} autoComplete="email" inputMode="email" required disabled={busy}/></label><button data-testid="send-code" disabled={busy||!metadata}>Send code</button></form>:<><form onSubmit={e=>{e.preventDefault();void verify()}}><p>Enter the six-digit code sent to {sentEmail}.</p><label className="form-group">Verification code<input data-testid="verification-code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} value={code} onChange={e=>setCode(e.target.value.replace(/[^0-9]/g,''))} required disabled={busy}/></label><button data-testid="verify-code" disabled={busy||code.length!==6}>Verify code</button></form><div className="actions"><button data-testid="resend-code" disabled={busy||cooldown>0} onClick={()=>void send()}>{cooldown>0?`Resend in ${cooldown}s`:'Resend code'}</button><button data-testid="change-address" disabled={busy} onClick={()=>{setSentEmail('');setCode('');setError('');setStage('idle')}}>Change email address</button></div><p>{terra ? 'Use the code from your assigned QA inbox. Ask the test operator if you need help viewing it.' : 'Check your spam folder if the email has not arrived. The service may apply additional sending limits.'}</p></>}</>}
   {!c.attempted && family!=='email' && <button data-testid="oauth-start" disabled={busy||!metadata} onClick={()=>void signIn()}>Sign in with {title}</button>}
@@ -188,5 +205,10 @@ export default function CertificationPage({family}: {family: Family}) {
     </div>
   </section>}
   {pendingTerra && c.checked && <button disabled={busy} onClick={resetTerra}>Start another verification</button>}
+  {metadata && <details>
+    <summary>Service and verification details</summary>
+    <p>Network: {networkName[metadata.issuer.network]}</p>
+    <p>After you verify, you have {Math.ceil(metadata.verification.maxAgeSeconds / 60)} minutes to save the certificate with the same wallet and account. If the window closes, verify again.</p>
+  </details>}
   <div className="actions"><Link to="/" data-testid="start-over">Return to methods</Link><Link to="/help">Privacy and help</Link></div></section></Page>
 }
