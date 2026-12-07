@@ -5,7 +5,7 @@ import { MemoryRouter } from 'react-router-dom'
 const f=vi.hoisted(()=>({request:vi.fn(),load:vi.fn(),acquire:vi.fn(),publish:vi.fn(),identity:vi.fn(),network:vi.fn(),authenticated:vi.fn(async()=>({authenticated:true}))}))
 vi.mock('../src/utils/certification',async()=>{
  const actual=await vi.importActual<typeof import('../src/utils/certification')>('../src/utils/certification')
- return {...actual,loadMetadata:f.load,request:f.request,wallet:{getPublicKey:f.identity,isAuthenticated:f.authenticated},CertificateAttempt:class extends actual.CertificateAttempt{constructor(family: 'email'|'x'|'discord'){super(family,{metadata:f.load,identity:async()=>(await f.identity()).publicKey,network:f.network,acquire:f.acquire,verify:async()=>true,stored:async()=>true,publish:f.publish})}}}
+ return {...actual,loadMetadata:f.load,request:f.request,requireWalletNetwork:vi.fn(async()=>{}),wallet:{getPublicKey:f.identity,isAuthenticated:f.authenticated},CertificateAttempt:class extends actual.CertificateAttempt{constructor(family: 'email'|'x'|'discord'){super(family,{metadata:f.load,identity:async()=>(await f.identity()).publicKey,network:f.network,acquire:f.acquire,verify:async()=>true,stored:async()=>true,publish:f.publish})}}}
 })
 import CertificationPage from '../src/pages/CertificationPage'
 import App, { WalletStatus } from '../src/App'
@@ -39,6 +39,16 @@ describe('actual frontend routes with offline fixture dependencies',()=>{
    }
  })
  it('ignores old global consent and defaults private for every family',()=>{localStorage.setItem('isChecked','true');for(const family of ['email','x','discord'] as const){page(family);expect((screen.getByTestId('publication-consent') as HTMLInputElement).checked).toBe(false);cleanup()}})
+ it('starts Terra email verification with the wallet identity approval before requesting the code', async () => {
+   f.load.mockResolvedValue({...metadata,issuer:{publicKey:issuer,network:'ttn'}})
+   page()
+   await send()
+   expect(f.identity).toHaveBeenCalledWith({identityKey:true})
+   expect(f.identity.mock.invocationCallOrder[0]).toBeLessThan(f.request.mock.invocationCallOrder[0])
+   expect(f.request).toHaveBeenCalledOnce()
+   expect(f.acquire).not.toHaveBeenCalled()
+   expect(screen.queryByTestId('publication-consent')).toBeNull()
+ })
  it('email private journey saves receipt without publication',async()=>{page();await send();expect(screen.getByTestId('resend-code')).toBeTruthy();expect(screen.getByTestId('change-address')).toBeTruthy();await verify();await screen.findByTestId('certificate-receipt');expect(f.acquire).toHaveBeenCalledOnce();expect(f.publish).not.toHaveBeenCalled();expect(screen.getByTestId('flow-status').getAttribute('data-stage')).toBe('complete')})
  it('failed code never displays issued receipt and allows correcting it',async()=>{f.request.mockImplementation(async(_family,data)=>data.funcAction==='sendEmail'?{emailSentStatus:true,sentEmail:data.email}:{verificationStatus:false});page();await send();await verify();await screen.findByRole('alert');expect(screen.queryByTestId('certificate-receipt')).toBeNull();expect(f.acquire).not.toHaveBeenCalled();expect((screen.getByTestId('verify-code') as HTMLButtonElement).disabled).toBe(false)})
  it('unconfirmed delivery remains address form; change address clears challenge',async()=>{f.request.mockResolvedValueOnce({emailSentStatus:false});page();fireEvent.change(screen.getByTestId('email-address'),{target:{value:'fixture@example.invalid'}});await waitFor(()=>expect((screen.getByTestId('send-code') as HTMLButtonElement).disabled).toBe(false));fireEvent.click(screen.getByTestId('send-code'));await screen.findByRole('alert');expect(screen.queryByTestId('verification-code')).toBeNull();f.request.mockImplementation(async(_family,data)=>({emailSentStatus:true,sentEmail:data.email}));fireEvent.click(screen.getByTestId('send-code'));await screen.findByTestId('verification-code');fireEvent.click(screen.getByTestId('change-address'));expect(screen.queryByTestId('verification-code')).toBeNull()})
