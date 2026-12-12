@@ -1,5 +1,5 @@
 import type { AcquireCertificateResult } from '@bsv/sdk'
-import { type Metadata, type TerraVisitAuth, createTerraVisitAuth, families, FlowError, liveDeps, requireFamily, requireWalletNetwork, sameFields, wallet } from './certification'
+import { type Metadata, type TerraVisitAuth, createTerraVisitAuth, families, FlowError, isWalletDecline, liveDeps, requireFamily, requireWalletNetwork, sameFields, wallet } from './certification'
 import { getBaseUrl } from './getBackendUrl'
 
 const attemptKey = 'socialcert-terra-email-attempt'
@@ -48,6 +48,15 @@ const recoveryDeps = {
   })
 }
 
+// Only a typed refusal from a direct wallet call means cancellation.
+// Issuer errors (including a 403) must retain their own recovery path.
+async function walletCheck<T>(result: Promise<T>): Promise<T> {
+  try { return await result } catch (error) {
+    if (isWalletDecline(error)) throw new FlowError('Certificate check cancelled. You can check again at any time.')
+    throw error
+  }
+}
+
 export async function checkTerraCertificate(attemptId: string, metadata: Metadata,
   { restore = false, auth = createTerraVisitAuth(), deps = recoveryDeps }:
     { restore?: boolean; auth?: TerraVisitAuth; deps?: typeof recoveryDeps } = {}): Promise<RecoveryResult> {
@@ -56,10 +65,10 @@ export async function checkTerraCertificate(attemptId: string, metadata: Metadat
   if (current.issuer.network !== 'ttn' || current.issuer.publicKey !== metadata.issuer.publicKey) {
     throw new FlowError('The issuer changed. Reopen the original Terra service before continuing.')
   }
-  await requireWalletNetwork(current, deps)
-  const subject = await deps.identity()
+  await walletCheck(requireWalletNetwork(current, deps))
+  const subject = await walletCheck(deps.identity())
   const receipt = await deps.receipt(attemptId, current, auth)
-  if (await deps.identity() !== subject) throw new FlowError(sessionChanged)
+  if (await walletCheck(deps.identity()) !== subject) throw new FlowError(sessionChanged)
   if (receipt.state === 'verified' || receipt.state === 'unavailable') return { state: receipt.state }
   const certificate = receipt.certificate as AcquireCertificateResult | undefined
   if (receipt.state !== 'issued' || !certificate || certificate.certifier !== current.issuer.publicKey ||
@@ -70,16 +79,18 @@ export async function checkTerraCertificate(attemptId: string, metadata: Metadat
       !await deps.verify(certificate)) {
     throw new FlowError('The original certificate could not be verified. Check again before saving anything.')
   }
-  let stored = await deps.stored(certificate)
+  let stored = await walletCheck(deps.stored(certificate))
   if (!stored && restore) {
-    await requireWalletNetwork(current, deps)
-    if (await deps.identity() !== subject) throw new FlowError(sessionChanged)
+    await walletCheck(requireWalletNetwork(current, deps))
+    if (await walletCheck(deps.identity()) !== subject) throw new FlowError(sessionChanged)
     // A lost import response or duplicate storage result can both leave the
     // original certificate saved. Check its exact serial and signature again.
-    try { await deps.restore(certificate, receipt.encryptedKeyring) } catch { /* inventory determines outcome */ }
-    stored = await deps.stored(certificate)
+    try { await deps.restore(certificate, receipt.encryptedKeyring) } catch (error) {
+      if (isWalletDecline(error)) throw new FlowError('Save cancelled. Your original request is still here.')
+    }
+    stored = await walletCheck(deps.stored(certificate))
     if (!stored) throw new FlowError('The wallet has not confirmed the save. Check this certificate again.')
   }
-  if (await deps.identity() !== subject) throw new FlowError(sessionChanged)
+  if (await walletCheck(deps.identity()) !== subject) throw new FlowError(sessionChanged)
   return stored ? { state: 'saved', certificate } : { state: 'restore' }
 }

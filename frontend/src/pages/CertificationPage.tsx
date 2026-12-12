@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import Page from '../components/Page'
-import { CertificateAttempt, createTerraVisitAuth, FlowError, families, Family, loadMetadata, Metadata, networkName, request, requireFamily, requireWalletNetwork, safeError, Stage, wallet } from '../utils/certification'
+import { CertificateAttempt, createTerraVisitAuth, FlowError, isWalletDecline, families, Family, loadMetadata, Metadata, networkName, request, requireFamily, requireWalletNetwork, safeError, Stage, wallet } from '../utils/certification'
 import { checkTerraCertificate, clearTerraAttempt, readTerraAttempt, writeTerraAttempt } from '../utils/terraCertificateRecovery'
 const paths = {email:'/EmailVerification',x:'/XVerification',discord:'/DiscordVerification'}
 const consentKey = (family: Family) => `socialcert-consent-${family}`
@@ -80,7 +80,7 @@ export default function CertificationPage({family}: {family: Family}) {
       } catch (error) {
         // Some bridges preserve the refusal code. Others report only that
         // the identity call failed. Neither case has contacted the issuer.
-        if (error && typeof error === 'object' && 'code' in error && error.code === 'ERR_PERMISSION_DENIED') {
+        if (isWalletDecline(error)) {
           throw new FlowError('Wallet access declined. No code was sent. You can try again when you’re ready.')
         }
         throw new FlowError('No code was sent. To continue, open your wallet and allow SocialCert to connect.')

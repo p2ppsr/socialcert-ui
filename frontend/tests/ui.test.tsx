@@ -51,6 +51,7 @@ describe('actual frontend routes with offline fixture dependencies',()=>{
    expect(screen.queryByTestId('publication-consent')).toBeNull()
  })
  it.each([
+   [{permissionDenied: true}, 'Wallet access declined. No code was sent. You can try again when you’re ready.'],
    [{code: 'ERR_PERMISSION_DENIED'}, 'Wallet access declined. No code was sent. You can try again when you’re ready.'],
    [new Error('wallet offline'), 'No code was sent. To continue, open your wallet and allow SocialCert to connect.']
  ])('keeps a failed Terra connection separate from code delivery', async (error, expected) => {

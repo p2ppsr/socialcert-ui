@@ -2,6 +2,12 @@ import { AuthFetch, Certificate, Hash, IdentityClient, Utils, WalletClient, Acqu
 import { getBaseUrl, getBackendUrl } from './getBackendUrl'
 import terraIssuer from './terraIssuer.json'
 export class FlowError extends Error {}
+export function isWalletDecline(error: unknown): boolean {
+  return !!error && typeof error === 'object' && (
+    ('permissionDenied' in error && error.permissionDenied === true) ||
+    ('code' in error && error.code === 'ERR_PERMISSION_DENIED')
+  )
+}
 export type Family = 'email' | 'x' | 'discord'
 export const families = {
   email: { name: 'Email', type: 'exOl3KM0dIJ04EW5pZgbZmPag6MdJXd3/a1enmUU/BA=', fields: ['email'] },
