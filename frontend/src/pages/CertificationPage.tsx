@@ -75,7 +75,16 @@ export default function CertificationPage({family}: {family: Family}) {
       await requireWalletNetwork(metadata)
       // The wallet can offer a visit for an identity request before AuthFetch
       // sends the peer challenge. Both still use the active wallet.
-      await wallet.getPublicKey({ identityKey: true })
+      try {
+        await wallet.getPublicKey({ identityKey: true })
+      } catch (error) {
+        // Some bridges preserve the refusal code. Others report only that
+        // the identity call failed. Neither case has contacted the issuer.
+        if (error && typeof error === 'object' && 'code' in error && error.code === 'ERR_PERMISSION_DENIED') {
+          throw new FlowError('Wallet access declined. No code was sent. You can try again when you’re ready.')
+        }
+        throw new FlowError('No code was sent. To continue, open your wallet and allow SocialCert to connect.')
+      }
     }
     const address = terra ? email.trim().toLowerCase() : email.trim()
     const result=await request('email',{email:address,funcAction:'sendEmail'}, terra ? { metadata, auth: terraVisitAuth.current } : undefined)

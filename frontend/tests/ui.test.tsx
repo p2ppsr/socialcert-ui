@@ -50,6 +50,34 @@ describe('actual frontend routes with offline fixture dependencies',()=>{
    expect(f.acquire).not.toHaveBeenCalled()
    expect(screen.queryByTestId('publication-consent')).toBeNull()
  })
+ it.each([
+   [{code: 'ERR_PERMISSION_DENIED'}, 'Wallet access declined. No code was sent. You can try again when you’re ready.'],
+   [new Error('wallet offline'), 'No code was sent. To continue, open your wallet and allow SocialCert to connect.']
+ ])('keeps a failed Terra connection separate from code delivery', async (error, expected) => {
+   f.load.mockResolvedValue({...metadata,issuer:{publicKey:issuer,network:'ttn'}})
+   f.identity.mockRejectedValueOnce(error)
+   page()
+   await screen.findByText(/Connect for free/)
+   fireEvent.change(screen.getByTestId('email-address'), {target:{value:'reader@example.invalid'}})
+   fireEvent.click(screen.getByTestId('send-code'))
+   expect((await screen.findByRole('alert')).textContent).toBe(expected)
+   expect(f.request).not.toHaveBeenCalled()
+   expect(f.acquire).not.toHaveBeenCalled()
+   fireEvent.click(screen.getByTestId('send-code'))
+   await screen.findByTestId('verification-code')
+   expect(f.request).toHaveBeenCalledOnce()
+ })
+ it('never claims no code was sent if the service response was lost', async () => {
+   f.load.mockResolvedValue({...metadata,issuer:{publicKey:issuer,network:'ttn'}})
+   f.request.mockRejectedValueOnce(new Error('delivery unknown'))
+   page()
+   await screen.findByText(/Connect for free/)
+   fireEvent.change(screen.getByTestId('email-address'), {target:{value:'reader@example.invalid'}})
+   fireEvent.click(screen.getByTestId('send-code'))
+   expect((await screen.findByRole('alert')).textContent).toContain('service connection')
+   expect(f.request).toHaveBeenCalledOnce()
+   expect(f.acquire).not.toHaveBeenCalled()
+ })
  it('explains free connection before sending and keeps the inbox isolated from wallet access', async () => {
    f.load.mockResolvedValue({...metadata,issuer:{publicKey:issuer,network:'ttn'}})
    page()
