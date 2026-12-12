@@ -75,9 +75,18 @@ export default function CertificationPage({family}: {family: Family}) {
       await requireWalletNetwork(metadata)
       // The wallet can offer a visit for an identity request before AuthFetch
       // sends the peer challenge. Both still use the active wallet.
-      await wallet.getPublicKey({ identityKey: true })
+      try {
+        await wallet.getPublicKey({ identityKey: true })
+      } catch (error) {
+        // Some bridges preserve the refusal code. Others report only that
+        // the identity call failed. Neither case has contacted the issuer.
+        if (error && typeof error === 'object' && 'code' in error && error.code === 'ERR_PERMISSION_DENIED') {
+          throw new FlowError('Wallet access declined. No code was sent. You can try again when you’re ready.')
+        }
+        throw new FlowError('No code was sent. To continue, open your wallet and allow SocialCert to connect.')
+      }
     }
-    const address=email.trim()
+    const address = terra ? email.trim().toLowerCase() : email.trim()
     const result=await request('email',{email:address,funcAction:'sendEmail'}, terra ? { metadata, auth: terraVisitAuth.current } : undefined)
     if(result.emailSentStatus!==true || typeof result.sentEmail!=='string' || !result.sentEmail)throw new FlowError('The service did not confirm delivery. Check the address and try again.')
     setSentEmail(result.sentEmail);setEmail(result.sentEmail);setSentAt(Date.now());setCode('');setStage('idle')
@@ -134,7 +143,7 @@ export default function CertificationPage({family}: {family: Family}) {
     }
     attempt.current = new CertificateAttempt(family)
     setRecovery('check')
-    await finish({ email: email.trim() }, false, terraAttempt)
+    await finish({ email: email.trim().toLowerCase() }, false, terraAttempt)
   })
   const signIn = () => run(async()=>{
     if(!metadata)throw new FlowError('Retry the service check before signing in.')
@@ -179,8 +188,9 @@ export default function CertificationPage({family}: {family: Family}) {
       : stage === 'partial' ? 'Certificate saved. Public sharing is unconfirmed.' : ''
   return <Page><section className="flow-card">
     <h1>{family === 'email' ? 'Verify your email' : `Verify your ${title} account`}</h1>
-    <p>{family === 'email' ? 'Enter your email to get a verification code.' : 'Sign in with your provider to confirm account control.'} Your certificate is saved in your wallet.</p>
-    {terra && <p>Use your assigned QA inbox and a Terra Testnet wallet. Your certificate stays private.</p>}
+    {terra && family === 'email'
+      ? !pendingTerra && !sentEmail && <p>Use your assigned QA inbox and a Terra Testnet wallet. Connect for free, then approve saving your private certificate.</p>
+      : <p>{family === 'email' ? 'Enter your email to get a verification code.' : 'Sign in with your provider to confirm account control.'} Your certificate is saved in your wallet.</p>}
     <p className="status" data-testid="flow-status" data-stage={stage} role="status">{status}</p>
     {error && <p className="error" role="alert">{error}</p>}
     {!metadata && <button onClick={checkService} disabled={busy}>Retry service check</button>}

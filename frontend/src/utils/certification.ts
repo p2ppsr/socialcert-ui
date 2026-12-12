@@ -1,5 +1,6 @@
 import { AuthFetch, Certificate, Hash, IdentityClient, Utils, WalletClient, AcquireCertificateResult, type WalletInterface } from '@bsv/sdk'
 import { getBaseUrl, getBackendUrl } from './getBackendUrl'
+import terraIssuer from './terraIssuer.json'
 export class FlowError extends Error {}
 export type Family = 'email' | 'x' | 'discord'
 export const families = {
@@ -31,6 +32,15 @@ export function requireFamily(data: Metadata, family: Family) {
   if (matches.length !== 1 || !matches[0].enabled || !sameFields(matches[0].fields, [...expected.fields])) throw new FlowError(`${expected.name} certification is currently unavailable. Try another method or check again later.`)
   return expected
 }
+export function requireTerraIssuer(data: Metadata, origin: string) {
+  const { network, publicKey, checkpoint } = data.issuer
+  if (origin !== 'https://staging.socialcert.net' || network !== 'ttn' ||
+      publicKey !== terraIssuer.publicKey || checkpoint?.height !== terraIssuer.checkpoint.height ||
+      checkpoint.hash !== terraIssuer.checkpoint.hash) {
+    throw new FlowError('The test issuer or network changed. Check the service before continuing.')
+  }
+}
+
 export async function loadMetadata(): Promise<Metadata> {
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), 8000)
@@ -41,7 +51,7 @@ export async function loadMetadata(): Promise<Metadata> {
     })
     if (!response.ok) throw new FlowError('The certification service is unavailable. Retry service check.')
     const data = validateMetadata(await response.json())
-    if (terra && data.issuer.network !== 'ttn') throw new FlowError('The test service is on the wrong network.')
+    if (terra) requireTerraIssuer(data, window.location.origin)
     return data
   } catch { throw new FlowError('The certification service could not be checked. Retry service check.') }
   finally { clearTimeout(timeout) }

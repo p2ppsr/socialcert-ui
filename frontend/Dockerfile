@@ -8,6 +8,10 @@ COPY package*.json ./
 RUN npm ci
 COPY . .
 RUN npm run build
+# Only the Terra workflow opts into building this descriptor. The regular
+# image retains its original manifest and has no staging descriptor.
+ARG TERRA_MANIFEST=false
+RUN if [ "$TERRA_MANIFEST" = true ]; then node scripts/terra-manifest.mjs; fi
 RUN node -e "require('fs').writeFileSync('/app/build/release.json',JSON.stringify({sourceCommit:process.env.SOURCE_COMMIT,version:require('./package.json').version}))"
 
 # Stage 2: Serve with Nginx
