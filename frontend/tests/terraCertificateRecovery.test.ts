@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createTerraVisitAuth, families, type Metadata } from '../src/utils/certification'
+import { CertificateAttempt, createTerraVisitAuth, families, type Metadata } from '../src/utils/certification'
 import { checkTerraCertificate, clearTerraAttempt, readTerraAttempt, writeTerraAttempt } from '../src/utils/terraCertificateRecovery'
 
 const attemptId = '1653af41-9358-427e-80ea-1d7bab7e7f12'
@@ -56,6 +56,42 @@ describe('Terra certificate recovery after reopening', () => {
       expect(deps.restore).not.toHaveBeenCalled()
       expect(deps.publish).not.toHaveBeenCalled()
     })
+  it('checks the same certificate after an interrupted wallet prompt without another issuance or save', async () => {
+    const { deps, metadata, certificate } = fixture()
+    const interrupted = Object.assign(new Error('bridge'), { code: 1, walletInterrupted: true })
+    deps.identity.mockRejectedValueOnce(interrupted)
+    await expect(checkTerraCertificate(attemptId, metadata, { deps })).rejects.toThrow('Certificate check interrupted')
+    expect(deps.receipt).not.toHaveBeenCalled()
+    deps.stored.mockRejectedValueOnce(interrupted)
+    await expect(checkTerraCertificate(attemptId, metadata, { deps, restore: true })).rejects.toThrow('Certificate check interrupted')
+    expect(deps.restore).not.toHaveBeenCalled()
+    expect(await checkTerraCertificate(attemptId, metadata, { deps })).toEqual({ state: 'saved', certificate })
+    expect(deps.receipt).toHaveBeenCalledTimes(2)
+    expect(deps.receipt).toHaveBeenLastCalledWith(attemptId, metadata, expect.anything())
+    expect(deps.acquire).not.toHaveBeenCalled()
+    expect(deps.publish).not.toHaveBeenCalled()
+  })
+  it('does not issue again after a wallet interruption during an original save', async () => {
+    const { deps } = fixture()
+    const attempt = new CertificateAttempt('email', deps)
+    deps.acquire.mockRejectedValueOnce({ code: 1, walletInterrupted: true })
+    const save = () => attempt.finish({ email: 'person@example.invalid' }, false, vi.fn(), attemptId)
+    await expect(save()).rejects.toThrow('Save interrupted')
+    await expect(save()).rejects.toThrow('Issuance could not be confirmed')
+    expect(deps.acquire).toHaveBeenCalledOnce()
+    expect(deps.publish).not.toHaveBeenCalled()
+  })
+  it('stops after an interrupted import and lets the user check the result first', async () => {
+    const { deps, metadata, certificate } = fixture()
+    deps.stored.mockResolvedValueOnce(false)
+    deps.restore.mockRejectedValueOnce({ walletInterrupted: true })
+    await expect(checkTerraCertificate(attemptId, metadata, { deps, restore: true })).rejects.toThrow('Save interrupted')
+    expect(deps.stored).toHaveBeenCalledOnce()
+    expect(await checkTerraCertificate(attemptId, metadata, { deps })).toEqual({ state: 'saved', certificate })
+    expect(deps.restore).toHaveBeenCalledOnce()
+    expect(deps.acquire).not.toHaveBeenCalled()
+    expect(deps.publish).not.toHaveBeenCalled()
+  })
   it('stops after a declined save without another wallet prompt', async () => {
     const { deps, metadata } = fixture()
     deps.stored.mockResolvedValueOnce(false)
@@ -66,10 +102,10 @@ describe('Terra certificate recovery after reopening', () => {
   })
   it('keeps wallet outages and service errors distinct from a wallet refusal', async () => {
     const { deps, metadata } = fixture()
-    const offline = Object.assign(new Error('offline'), { permissionDenied: 'true' })
+    const offline = Object.assign(new Error('offline'), { permissionDenied: 'true', walletInterrupted: 'true', code: 1 })
     deps.identity.mockRejectedValueOnce(offline)
     await expect(checkTerraCertificate(attemptId, metadata, { deps })).rejects.toBe(offline)
-    const service = Object.assign(new Error('forbidden'), { code: 'ERR_PERMISSION_DENIED' })
+    const service = Object.assign(new Error('forbidden'), { code: 'ERR_PERMISSION_DENIED', walletInterrupted: true })
     deps.receipt.mockRejectedValueOnce(service)
     await expect(checkTerraCertificate(attemptId, metadata, { deps })).rejects.toBe(service)
     expect(deps.restore).not.toHaveBeenCalled()

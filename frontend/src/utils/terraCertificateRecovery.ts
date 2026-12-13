@@ -1,5 +1,5 @@
 import type { AcquireCertificateResult } from '@bsv/sdk'
-import { type Metadata, type TerraVisitAuth, createTerraVisitAuth, families, FlowError, isWalletDecline, liveDeps, requireFamily, requireWalletNetwork, sameFields, wallet } from './certification'
+import { type Metadata, type TerraVisitAuth, createTerraVisitAuth, families, FlowError, interruptedSave, isWalletDecline, isWalletInterruption, liveDeps, requireFamily, requireWalletNetwork, sameFields, wallet } from './certification'
 import { getBaseUrl } from './getBackendUrl'
 
 const attemptKey = 'socialcert-terra-email-attempt'
@@ -52,6 +52,7 @@ const recoveryDeps = {
 // Issuer errors (including a 403) must retain their own recovery path.
 async function walletCheck<T>(result: Promise<T>): Promise<T> {
   try { return await result } catch (error) {
+    if (isWalletInterruption(error)) throw new FlowError('Certificate check interrupted. Your request is still here.')
     if (isWalletDecline(error)) throw new FlowError('Certificate check cancelled. You can check again at any time.')
     throw error
   }
@@ -86,6 +87,7 @@ export async function checkTerraCertificate(attemptId: string, metadata: Metadat
     // A lost import response or duplicate storage result can both leave the
     // original certificate saved. Check its exact serial and signature again.
     try { await deps.restore(certificate, receipt.encryptedKeyring) } catch (error) {
+      if (isWalletInterruption(error)) throw new FlowError(interruptedSave)
       if (isWalletDecline(error)) throw new FlowError('Save cancelled. Your original request is still here.')
     }
     stored = await walletCheck(deps.stored(certificate))

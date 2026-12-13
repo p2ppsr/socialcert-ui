@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import Page from '../components/Page'
-import { CertificateAttempt, createTerraVisitAuth, FlowError, isWalletDecline, families, Family, loadMetadata, Metadata, networkName, request, requireFamily, requireWalletNetwork, safeError, Stage, wallet } from '../utils/certification'
+import { CertificateAttempt, createTerraVisitAuth, FlowError, isWalletDecline, isWalletInterruption, families, Family, loadMetadata, Metadata, networkName, request, requireFamily, requireWalletNetwork, safeError, Stage, wallet } from '../utils/certification'
 import { checkTerraCertificate, clearTerraAttempt, readTerraAttempt, writeTerraAttempt } from '../utils/terraCertificateRecovery'
 const paths = {email:'/EmailVerification',x:'/XVerification',discord:'/DiscordVerification'}
 const consentKey = (family: Family) => `socialcert-consent-${family}`
@@ -80,6 +80,9 @@ export default function CertificationPage({family}: {family: Family}) {
       } catch (error) {
         // Some bridges preserve the refusal code. Others report only that
         // the identity call failed. Neither case has contacted the issuer.
+        if (isWalletInterruption(error)) {
+          throw new FlowError('Connection interrupted. No code was sent. You can try again when you’re ready.')
+        }
         if (isWalletDecline(error)) {
           throw new FlowError('Wallet access declined. No code was sent. You can try again when you’re ready.')
         }
