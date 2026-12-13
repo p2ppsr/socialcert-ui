@@ -2,6 +2,12 @@ import { AuthFetch, Certificate, Hash, IdentityClient, Utils, WalletClient, Acqu
 import { getBaseUrl, getBackendUrl } from './getBackendUrl'
 import terraIssuer from './terraIssuer.json'
 export class FlowError extends Error {}
+// Numeric SDK errors also cover outages. Only the native wallet can report
+// that the app left the foreground while a wallet operation was in progress.
+export function isWalletInterruption(error: unknown): boolean {
+  return !!error && typeof error === 'object' && 'walletInterrupted' in error && error.walletInterrupted === true
+}
+export const interruptedSave = 'Save interrupted. Check the certificate status before trying to save again.'
 export function isWalletDecline(error: unknown): boolean {
   return !!error && typeof error === 'object' && (
     ('permissionDenied' in error && error.permissionDenied === true) ||
@@ -229,7 +235,12 @@ export class CertificateAttempt {
         if (this.attempted) throw new FlowError('Issuance could not be confirmed. Check your wallet before starting again; this page will not issue another certificate automatically.')
         this.attempted = true
         stage('issuing')
-        this.certificate = await this.deps.acquire(metadata.issuer.publicKey, expected.type, fields, terraAttemptId)
+        try {
+          this.certificate = await this.deps.acquire(metadata.issuer.publicKey, expected.type, fields, terraAttemptId)
+        } catch (error) {
+          if (terraAttemptId && isWalletInterruption(error)) throw new FlowError(interruptedSave)
+          throw error
+        }
       }
       const c = this.certificate
       if (c.certifier !== metadata.issuer.publicKey || c.type !== expected.type || c.subject !== subject || !sameFields(Object.keys(c.fields), [...expected.fields]) || !c.signature || !(await this.deps.verify(c)) || !(await this.deps.stored(c))) throw new FlowError('The wallet receipt could not be validated. Check your wallet; no additional certificate will be issued by retrying the receipt check.')
